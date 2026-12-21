@@ -170,8 +170,10 @@ describe("streamChatCompletion", () => {
       )
     );
     const events = await collect(streamChatCompletion(config, request));
-    expect(events).toHaveLength(1);
-    const event = events[0] as { type: string; message: string };
+    // 0.5.0: a `meta` metadata event (status + headers) precedes the error.
+    expect(events).toHaveLength(2);
+    expect(events[0]).toMatchObject({ type: "meta", status: 401 });
+    const event = events[1] as { type: string; message: string };
     expect(event.type).toBe("error");
     expect(event.message).toContain("Authentication failed");
     expect(event.message).toContain("Check the API key");
@@ -180,11 +182,13 @@ describe("streamChatCompletion", () => {
   it("maps 429 and 500 to useful messages", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("slow down", { status: 429 })));
     const rateLimited = await collect(streamChatCompletion(config, request));
-    expect((rateLimited[0] as { message: string }).message).toContain("Rate limited");
+    expect(rateLimited[0]).toMatchObject({ type: "meta", status: 429 });
+    expect((rateLimited[1] as { message: string }).message).toContain("Rate limited");
+    expect((rateLimited[1] as { status?: number }).status).toBe(429);
 
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("boom", { status: 503 })));
     const serverError = await collect(streamChatCompletion(config, request));
-    expect((serverError[0] as { message: string }).message).toContain("HTTP 503");
+    expect((serverError[1] as { message: string }).message).toContain("HTTP 503");
   });
 
   it("surfaces network failures as error events", async () => {
@@ -231,7 +235,9 @@ describe("streamChatCompletion", () => {
       )
     );
     const events = await collect(streamChatCompletion(config, request));
-    expect(events).toEqual([
+    // 0.5.0: response metadata is yielded first for the reliability layer.
+    expect(events[0]).toMatchObject({ type: "meta", status: 200 });
+    expect(events.slice(1)).toEqual([
       { type: "text-delta", delta: "Full answer" },
       { type: "done", finishReason: "stop" }
     ]);

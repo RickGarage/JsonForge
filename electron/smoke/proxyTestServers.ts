@@ -307,12 +307,12 @@ export async function startHttpProxyTestServer(credentials: {
 // OpenAI-compatible SSE target for proxy checks
 // ---------------------------------------------------------------------------
 
-export type ProxyTargetMode = "text" | "tool" | "hang";
+export type ProxyTargetMode = "text" | "tool" | "hang" | "tokenrouter-throttle";
 
 export interface ProxyTargetServer {
   baseUrl: string;
   mode: ProxyTargetMode;
-  requests: Array<{ path?: string; hasAuth: boolean }>;
+  requests: Array<{ path?: string; hasAuth: boolean; authorization?: string }>;
   close(): Promise<void>;
 }
 
@@ -323,6 +323,7 @@ function sse(payload: unknown): string {
 export async function startProxyTargetServer(): Promise<ProxyTargetServer> {
   const requests: ProxyTargetServer["requests"] = [];
   let hangTimer: NodeJS.Timeout | null = null;
+  let throttleHits = 0;
   const handle: ProxyTargetServer = {
     baseUrl: "",
     mode: "text",
@@ -334,8 +335,25 @@ export async function startProxyTargetServer(): Promise<ProxyTargetServer> {
     const chunks: Buffer[] = [];
     req.on("data", chunk => chunks.push(chunk as Buffer));
     req.on("end", () => {
-      requests.push({ path: req.url, hasAuth: typeof req.headers["authorization"] === "string" });
+      requests.push({
+        path: req.url,
+        hasAuth: typeof req.headers["authorization"] === "string",
+        authorization: typeof req.headers["authorization"] === "string" ? req.headers["authorization"] : undefined
+      });
+      // TokenRouter-shaped behaviour: the first request is throttled with a
+      // Retry-After; later requests stream SSE text plus a usage chunk.
+      if (handle.mode === "tokenrouter-throttle" && throttleHits++ === 0) {
+        res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "1" });
+        res.end(JSON.stringify({ error: { message: "Rate limit exceeded", code: "rate_limit_exceeded" } }));
+        return;
+      }
       res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+      if (handle.mode === "tokenrouter-throttle") {
+        res.write(sse({ choices: [{ delta: { content: "ready" }, finish_reason: null }] }));
+        res.write(sse({ choices: [], usage: { prompt_tokens: 11, completion_tokens: 3, total_tokens: 14 } }));
+        res.end("data: [DONE]\n\n");
+        return;
+      }
       if (handle.mode === "tool") {
         res.write(
           sse({

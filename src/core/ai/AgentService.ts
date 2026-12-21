@@ -10,6 +10,8 @@
 import { nanoid } from "nanoid";
 import { AgentSession, SessionStore } from "./SessionStore";
 import { buildSystemPrompt } from "./PromptBuilder";
+import { compactMessages, compactToolResultText, estimateContextTokens } from "./reliability/ContextCompactor";
+import type { ProviderErrorCategory } from "./types";
 import { ToolRegistry } from "./tools/ToolRegistry";
 import { ToolDefinition, ToolResult } from "./tools/types";
 import {
@@ -21,10 +23,17 @@ import {
   describeAiError
 } from "./types";
 
+export interface AgentRunContext {
+  /** 1 agent task, 2 tool-result continuation, 3 user retry. */
+  priority: 1 | 2 | 3;
+  taskId: string;
+}
+
 export type AgentTransport = (
   providerId: string,
   request: AiChatRequest,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  context?: AgentRunContext
 ) => AsyncIterable<AiStreamEvent>;
 
 export type AgentStatus = "idle" | "running" | "cancelling";
@@ -79,6 +88,14 @@ export interface AgentSettings {
   historyLimit: number;
   temperature?: number;
   maxTokens?: number;
+
+  /** Deterministic history compaction once estimates pass the threshold. */
+  contextCompactionEnabled?: boolean;
+  contextCompactAtTokens?: number;
+  /** Hard cap on tool executions per task (duplicates of read-only calls excluded). */
+  maxToolCallsPerTask?: number;
+  /** Max chars of a tool result fed back to the model. */
+  maxToolResultChars?: number;
 }
 
 export interface AgentSnapshot {
@@ -94,6 +111,10 @@ export interface AgentSnapshot {
   providerId: string | null;
   /** Non-streaming status line shown in the panel header. */
   statusLine: string | null;
+  /** Estimated tokens of the most recent request context. */
+  contextTokens: number;
+  /** Machine category of the last failure, for retry UI. */
+  errorCategory: ProviderErrorCategory | null;
 }
 
 const DEFAULT_SETTINGS: AgentSettings = {
@@ -101,7 +122,11 @@ const DEFAULT_SETTINGS: AgentSettings = {
   approvalPolicy: "destructive",
   historyLimit: 60,
   temperature: 0.2,
-  maxTokens: 4096
+  maxTokens: 4096,
+  contextCompactionEnabled: true,
+  contextCompactAtTokens: 90_000,
+  maxToolCallsPerTask: 200,
+  maxToolResultChars: 12_000
 };
 
 /** Absolute ceiling for one run, regardless of iterations. */
@@ -164,6 +189,10 @@ export class AgentService {
   private lastUserText: string | null = null;
   private pendingApproval: AgentPendingApproval | null = null;
   private approvalResolver: ((approved: boolean) => void) | null = null;
+  private contextTokens = 0;
+  private errorCategory: ProviderErrorCategory | null = null;
+  private readOnlyResultCache = new Map<string, ToolResult>();
+  private runPriority: 1 | 2 | 3 = 1;
   private toolSummaryOverride:
     | ((name: string, args: Record<string, unknown>, result: ToolResult) => string | undefined)
     | null = null;
@@ -224,7 +253,9 @@ export class AgentService {
       error: this.error,
       pendingApproval: this.pendingApproval,
       providerId: this.providerId,
-      statusLine: this.statusLine
+      statusLine: this.statusLine,
+      contextTokens: this.contextTokens,
+      errorCategory: this.errorCategory
     };
   }
 
@@ -266,6 +297,8 @@ export class AgentService {
     this.statusLine = null;
     this.pendingApproval = null;
     this.approvalResolver = null;
+    this.errorCategory = null;
+    this.readOnlyResultCache = new Map();
   }
 
   public cancel(): void {
@@ -307,10 +340,12 @@ export class AgentService {
     if (!session) session = this.sessions.create();
 
     this.error = null;
+    this.errorCategory = null;
     this.activities = [];
     this.streamingText = "";
     this.iteration = 0;
     this.lastUserText = trimmed;
+    this.runPriority = 1;
 
     this.sessions.appendMessage(session.id, { role: "user", content: trimmed, kind: "user" });
     await this.runLoop(session, this.newRunId(), trimmed);
@@ -319,6 +354,7 @@ export class AgentService {
   /** Retries the last user request after a failure or a stop. */
   public async retry(): Promise<void> {
     if (this.status !== "idle") return;
+    this.runPriority = 3;
     const session = this.sessions.active();
     if (!session || !this.lastUserText) return;
     const last = session.messages[session.messages.length - 1];
@@ -342,6 +378,9 @@ export class AgentService {
   // ---------------------------------------------------------------- loop
 
   private async runLoop(session: AgentSession, runId: string, userText: string): Promise<void> {
+    // Read-only dedup is scoped to ONE task: a fresh request must execute
+    // its tools again (imports/app state may have changed between tasks).
+    this.readOnlyResultCache = new Map();
     const abort = new AbortController();
     this.runAbort = abort;
     this.status = "running";
@@ -390,15 +429,23 @@ export class AgentService {
         let streamedText = "";
         let toolCalls: AiToolCall[] = [];
         let failed: string | null = null;
+        let failedCategory: ProviderErrorCategory | null = null;
         let cancelled = false;
 
-        for await (const event of this.transport(providerId, request, abort.signal)) {
+        for await (const event of this.transport(providerId, request, abort.signal, {
+          priority: step === 1 ? this.runPriority : 2,
+          taskId: runId
+        })) {
           if (abort.signal.aborted) {
             cancelled = true;
             break;
           }
           switch (event.type) {
             case "text-delta": {
+              // Content after an earlier attempt's error means the automatic
+              // retry recovered - the failure no longer counts.
+              failed = null;
+              failedCategory = null;
               streamedText += event.delta;
               this.streamingText = streamedText;
               const messages = this.sessions.get(session.id)!.messages;
@@ -407,16 +454,33 @@ export class AgentService {
               break;
             }
             case "tool-calls":
+              failed = null;
+              failedCategory = null;
               toolCalls = [...toolCalls, ...event.calls];
               break;
             case "status":
               this.statusLine = event.message;
               this.emit();
               break;
+            case "retry-status":
+              this.statusLine = event.message;
+              this.emit();
+              break;
+            case "meta":
+            case "usage":
+              // Handled by the reliability layer inside the transport.
+              break;
             case "error":
               failed = event.message;
+              failedCategory = event.category ?? null;
               break;
             case "done":
+              // Only a done that follows streamed content clears a failure;
+              // a bare done after an error keeps the error visible.
+              if (streamedText || toolCalls.length > 0) {
+                failed = null;
+                failedCategory = null;
+              }
               break;
           }
         }
@@ -443,6 +507,7 @@ export class AgentService {
         if (failed) {
           this.deps.onEvent?.({ type: "failed", runId, sessionId: session.id, label: taskLabel, message: failed });
           this.error = failed;
+          this.errorCategory = failedCategory;
           // A message that carries nothing is not worth keeping in history.
           const messages = this.sessions.get(session.id)!.messages;
           const last = messages[assistantIndex];
@@ -461,11 +526,12 @@ export class AgentService {
           return;
         }
 
-        // Run the requested tools in order and feed results back to the model.
+        // Run the requested tools. Consecutive read-only calls are safe to
+        // run in parallel (bounded by the provider-agnostic cap below);
+        // mutating/destructive calls always run sequentially in order.
         ensureTaskStarted();
-        for (const call of toolCalls) {
-          if (abort.signal.aborted) break;
-          const result = await this.executeToolCall(call, runId, taskLabel, abort.signal);
+        const toolBudget = this.settings.maxToolCallsPerTask ?? 200;
+        const appendResult = (call: AiToolCall, result: ToolResult): void => {
           toolCount += 1;
           if (result.ok && MILESTONE_TOOLS.has(call.name)) {
             this.deps.onEvent?.({
@@ -476,13 +542,70 @@ export class AgentService {
               summary: this.toolSummaryOverride?.(call.name, call.arguments as Record<string, unknown>, result)
             });
           }
+          const payload = JSON.stringify(result.ok ? { ok: true, result: result.data } : { ok: false, error: result.error });
           this.sessions.appendMessage(session.id, {
             role: "tool",
-            content: JSON.stringify(result.ok ? { ok: true, result: result.data } : { ok: false, error: result.error }),
+            content: compactToolResultText(payload, this.settings.maxToolResultChars ?? 12_000),
             toolCallId: call.id,
             name: call.name,
             kind: "tool-result"
           });
+        };
+        const isParallelSafe = (call: AiToolCall): boolean => {
+          const definition = this.registry.get(call.name);
+          return Boolean(definition && !definition.mutating && !definition.destructive && !this.needsApproval(definition));
+        };
+        let cursor = 0;
+        while (cursor < toolCalls.length) {
+          if (abort.signal.aborted) break;
+          if (toolCount >= toolBudget) {
+            this.error = `Stopped: this task reached the tool-call budget (${toolBudget}). Ask me to continue with the remaining work, or raise the limit in AI Reliability settings.`;
+            break;
+          }
+          if (isParallelSafe(toolCalls[cursor])) {
+            const batch: AiToolCall[] = [];
+            while (cursor < toolCalls.length && isParallelSafe(toolCalls[cursor]) && batch.length < 8 && toolCount + batch.length < toolBudget) {
+              batch.push(toolCalls[cursor]);
+              cursor += 1;
+            }
+            // Partition identical read-only calls: the dedup cache only
+            // fills AFTER execution, so without this both copies would run.
+            const seenKeys = new Map<string, AiToolCall>();
+            const unique: AiToolCall[] = [];
+            const duplicates: AiToolCall[] = [];
+            for (const call of batch) {
+              const key = `${call.name}:${stableStringify(call.arguments)}`;
+              if (seenKeys.has(key) || this.readOnlyResultCache.has(key)) {
+                duplicates.push(call);
+              } else {
+                seenKeys.set(key, call);
+                unique.push(call);
+              }
+            }
+            const uniqueResults = await Promise.all(unique.map(call => this.executeToolCall(call, runId, taskLabel, abort.signal)));
+            const byId = new Map(unique.map((call, i) => [call.id, uniqueResults[i]]));
+            for (const call of duplicates) {
+              const key = `${call.name}:${stableStringify(call.arguments)}`;
+              const cached = this.readOnlyResultCache.get(key);
+              if (cached) byId.set(call.id, cached);
+            }
+            batch.forEach(call => {
+              const result = byId.get(call.id);
+              if (result) appendResult(call, result);
+            });
+          } else {
+            const call = toolCalls[cursor];
+            cursor += 1;
+            const result = await this.executeToolCall(call, runId, taskLabel, abort.signal);
+            appendResult(call, result);
+          }
+        }
+        if (this.error && toolCount >= toolBudget) {
+          // Budget hit: end the task with the explanatory error above.
+          this.status = "idle";
+          this.statusLine = null;
+          this.emit();
+          return;
         }
         if (abort.signal.aborted) {
           this.status = "idle";
@@ -549,6 +672,28 @@ export class AgentService {
     this.statusLine = `Running ${call.name}...`;
     this.emit();
 
+    const definition0 = definition;
+    const dedupKey =
+      definition0 && !definition0.mutating && !definition0.destructive
+        ? `${call.name}:${stableStringify(call.arguments)}`
+        : null;
+    if (dedupKey) {
+      const cached = this.readOnlyResultCache.get(dedupKey);
+      if (cached) {
+        const activity2: AgentToolActivity = {
+          id: call.id,
+          name: call.name || "(unnamed tool)",
+          args: call.arguments,
+          argsSummary: summarizeArguments(call.arguments),
+          status: "ok",
+          summary: "Reused identical result from earlier in this task (no duplicate execution)."
+        };
+        this.activities = [...this.activities, activity2];
+        this.emit();
+        return cached;
+      }
+    }
+
     const patch = (changes: Partial<AgentToolActivity>): void => {
       this.activities = this.activities.map(item => (item.id === activity.id ? { ...item, ...changes } : item));
       this.emit();
@@ -595,6 +740,9 @@ export class AgentService {
       { runId, taskLabel, signal },
       call.parseError
     );
+    if (dedupKey && result.ok) {
+      this.readOnlyResultCache.set(dedupKey, result);
+    }
     patch({
       status: result.ok ? "ok" : "error",
       summary: this.summarizeResult(call.name, call.arguments, result),
@@ -682,12 +830,26 @@ export class AgentService {
         messages.push({ role: "user", content: message.content ?? "" });
       }
     }
-    return messages;
+    const compacted = compactMessages(messages, {
+      enabled: this.settings.contextCompactionEnabled ?? true,
+      compactAtTokens: this.settings.contextCompactAtTokens ?? 90_000
+    });
+    this.contextTokens = estimateContextTokens(compacted.messages, this.registry.toAiTools()).totalTokens;
+    return compacted.messages;
   }
 
   public static newId(): string {
     return nanoid(8);
   }
+}
+
+/** Deterministic JSON for dedup keys (object keys sorted recursively). */
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  return `{${keys.map(k => `${JSON.stringify(k)}:${stableStringify(record[k])}`).join(",")}}`;
 }
 
 /** Short "key=value" preview of tool arguments, shared with the UI. */

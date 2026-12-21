@@ -6,6 +6,110 @@ All notable changes to this project are documented here. Format based on
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-21
+
+**TokenRouter integration, smart rate-limit management and intelligent
+retry/agent reliability.** Every provider request now flows through one
+central scheduling + retry layer shared by all conversations and agent
+tasks. Crucially, retries always reuse the exact same configured provider,
+model, API key and proxy - there is **no provider fallback, no automatic
+model switching and no credential/proxy rotation**, anywhere.
+
+### Added
+
+* **TokenRouter preset**. First-class built-in provider for
+  [tokenrouter.com](https://www.tokenrouter.com) (`https://api.tokenrouter.com/v1`,
+  OpenAI-compatible chat completions, Bearer auth via the existing secure
+  credential store - no key is ever hardcoded or exposed). The model field
+  is free text with suggestions from the official catalog
+  (tokenrouter.com/models); pricing is never invented - optional
+  user/catalog $/1M fields drive cost estimates only. Streamed usage is
+  requested via `stream_options.include_usage` when supported.
+* **Per-model Agent compatibility test**. The basic connection test only
+  proves the endpoint answers; the new compatibility test verifies - per
+  configured model, through the same provider/proxy - basic chat,
+  streaming, tool calling, multi-round tool continuation, usage reporting
+  and cancellation, and records a capability profile on the provider
+  (`compatible` / `partial` / `incompatible`). TokenRouter's internal
+  per-model variation is handled by measurement, not assumption.
+* **Central `RateLimitManager`**. One scheduler for all providers, chats,
+  tool rounds and tests: per-account queues (duplicated provider entries
+  for the same account share one budget via a non-secret credential
+  fingerprint), per-priority ordering (agent task > tool continuation >
+  user retry > connection test > background), a global concurrency cap,
+  queue timeouts and cancellation. Adaptive concurrency (AIMD) starts
+  conservative, grows on sustained success, shrinks on throttling, and
+  honours `Retry-After` / `X-RateLimit-*` headers when present. Manual
+  fixed-limit mode is available. No provider thresholds are hardcoded.
+* **`RetryManager` + reliable streaming client**. Bounded automatic retries
+  (default 3 total attempts) with exponential backoff + jitter and
+  provider `Retry-After` (seconds or HTTP-date) honoured. Errors are
+  classified: temporary 429 throttling and 408/425/5xx/network faults retry
+  safely *only before anything streamed*; 402/billing/credit exhaustion
+  (including quota errors disguised as 429) stops with a clear message;
+  401/403/404/400/422 never blind-retry. Over-long provider waits are
+  deferred to a manual Retry instead of sleeping. Partial streams and
+  streamed tool calls are never replayed, so no tool can execute twice
+  from a retry; completed tools and the one-Undo-per-task transaction
+  grouping are preserved.
+* **Provider health monitor + usage/budgets**. Observed-only metrics per
+  account (status Healthy/Throttled/Unavailable, active/queued, effective
+  limit, latencies, success/failure/429/retry counts, cooldown countdown,
+  provider-reported remaining quota) with a clear-stats control. Usage is
+  tracked per task/conversation/provider and per day, keeping
+  provider-confirmed tokens separate from labelled local estimates, with
+  retry overhead broken out. Optional per-task and daily token budgets
+  warn at a configurable ratio and pause cleanly at the hard limit.
+* **AI Reliability settings** (Settings → AI Reliability): scheduling
+  mode/limits, retry attempts/delays/defer threshold, context compaction
+  thresholds, max turns/tool calls per task, and budgets - conservative
+  defaults, persisted locally, pushed to the Electron main process when
+  running desktop. Reliability events feed the Notification Center
+  (throttled/recovered/billing/auth/budget, rate-limited against spam) and
+  a redacted "copy safe diagnostics" action (no keys, headers or prompts).
+* **Agent optimisation**: deterministic context compaction (system
+  instructions and recent work preserved, tool-call pairing intact),
+  cached tool schemas and application capability digest (invalidated on
+  registry change), bounded parallel execution of consecutive read-only
+  tool calls with in-order reporting, per-task de-duplication of identical
+  read-only calls, compacted tool results, and a configurable per-task
+  tool-call budget.
+* **Packaged smoke check** `electron-tokenrouter-reliability`: a
+  TokenRouter-shaped local server throttles with 429 + `Retry-After`, then
+  streams SSE with a usage chunk; the packaged app must recover through
+  the same SOCKS5 proxy session with Bearer auth on both attempts.
+
+### Changed
+
+* Provider streams now emit reliability metadata (`meta` response headers,
+  `usage` chunks, `retry-status` countdowns); the agent chat shows the
+  retry countdown, failure category, provider/model, context-size estimate
+  and safe-diagnostics copy on errors.
+* Proxy behaviour is unchanged: retries reuse the exact same per-provider
+  Electron session/proxy; a failed proxy still fails loudly, never
+  silently direct.
+
+### Migration
+
+0.4.x configurations, credentials and proxies are preserved untouched.
+Reliability settings are additive (new local key, conservative defaults);
+existing providers gain optional capability/pricing fields only when you
+run the compatibility test or enter pricing. TokenRouter model IDs remain
+free text - pick any current ID from tokenrouter.com/models.
+
+### Tests
+
+269 tests (28 files), all deterministic/local - no live TokenRouter
+account or paid key in CI: retry classification/backoff/deferral, header
+parsing, scheduler isolation/priorities/AIMD/cooldowns/cancellation, the
+reliable client (429 recovery, billing-vs-throttle, partial-stream and
+tool-call no-replay, budget blocking, usage accounting), a throttled
+Score-HUD agent task end-to-end (single mutation, single transaction,
+identical destination on every attempt), TokenRouter wire protocol and
+compatibility verdicts, health-panel UI, plus the existing proxy
+transport suite.
+
+
 ## [0.4.0] - 2026-12-21
 
 JsonForge is now **AI-first**: the app opens on an Agent Workspace where the

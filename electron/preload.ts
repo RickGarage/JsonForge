@@ -57,8 +57,16 @@ const bridge = {
     setActive: (id: string | null) => ipcRenderer.invoke("ai:setActive", id),
     clearApiKey: (id: string) => ipcRenderer.invoke("ai:clearApiKey", id),
     testConnection: (request: unknown) => ipcRenderer.invoke("ai:testConnection", request),
-    chat: (runId: string, providerId: string, request: unknown): Promise<void> =>
-      ipcRenderer.invoke("ai:chat", { runId, providerId, request }),
+    chat: (runId: string, providerId: string, request: unknown, context?: unknown): Promise<void> =>
+      ipcRenderer.invoke("ai:chat", { runId, providerId, request, context }),
+    setReliabilitySettings: (settings: unknown): Promise<void> => ipcRenderer.invoke("ai:setReliabilitySettings", settings),
+    getReliabilitySnapshot: (): Promise<unknown> => ipcRenderer.invoke("ai:getReliabilitySnapshot"),
+    clearReliabilityStats: (): Promise<unknown> => ipcRenderer.invoke("ai:clearReliabilityStats"),
+    onReliabilityEvent: (handler: (event: unknown) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, payload: unknown) => handler(payload);
+      ipcRenderer.on("ai:reliability-event", listener);
+      return () => ipcRenderer.removeListener("ai:reliability-event", listener);
+    },
     cancel: (runId: string): Promise<void> => ipcRenderer.invoke("ai:cancel", runId),
     onEvent: (handler: (payload: { runId: string; event: unknown }) => void): (() => void) => {
       const listener = (_event: Electron.IpcRendererEvent, payload: { runId: string; event: unknown }) => handler(payload);

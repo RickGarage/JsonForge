@@ -114,7 +114,24 @@ export function buildProjectDigest(maxChars = 6000): ProjectContext {
 }
 
 /** Compact digest of what the installed app offers, from the real registries. */
+let digestCache: { key: string; value: string } | null = null;
+
 export function buildApplicationDigest(): string {
+  // The digest changes only when registries gain entries (templates/element
+  // types). Memoise keyed by their sizes so per-request prompt building
+  // doesn't re-walk every registry; invalidates automatically on growth.
+  try {
+    const key = `${TemplateRegistry.list().length}:${ElementRegistry.get().list().length}`;
+    if (digestCache && digestCache.key === key) return digestCache.value;
+    const value = buildApplicationDigestUncached();
+    digestCache = { key, value };
+    return value;
+  } catch {
+    return buildApplicationDigestUncached();
+  }
+}
+
+function buildApplicationDigestUncached(): string {
   const lines: string[] = [];
   try {
     const templates = TemplateRegistry.list()

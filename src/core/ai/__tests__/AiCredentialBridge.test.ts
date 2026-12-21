@@ -134,7 +134,7 @@ describe("AiCredentialBridge (web fallback)", () => {
 
 describe("AiCredentialBridge (Electron IPC)", () => {
   it("never receives API keys and streams events through the IPC channel", async () => {
-    const listeners = new Set<(payload: { runId: string; event: unknown }) => void>();
+    const listeners = new Set<(payload: { runId: string; event: unknown; ended?: boolean }) => void>();
     const sent: Array<{ channel: string; args: unknown[] }> = [];
     const api = {
       getState: async () => ({
@@ -158,13 +158,16 @@ describe("AiCredentialBridge (Electron IPC)", () => {
         // Events are pushed asynchronously after the invoke resolves.
         setTimeout(() => {
           for (const listener of listeners) {
-            listener({ runId, event: { type: "text-delta", delta: "Hello from main" } });
-            listener({ runId, event: { type: "done", finishReason: "stop" } });
+            listener({ runId, event: { type: "text-delta", delta: "Hello from main" }, ended: false });
+            listener({ runId, event: { type: "done", finishReason: "stop" }, ended: false });
+            // Real main process terminates every run with an explicit marker
+            // (intermediate errors from auto-retries must not close early).
+            listener({ runId, event: null, ended: true });
           }
         }, 1);
       },
       cancel: async () => {},
-      onEvent: (handler: (payload: { runId: string; event: unknown }) => void) => {
+      onEvent: (handler: (payload: { runId: string; event: unknown; ended?: boolean }) => void) => {
         listeners.add(handler);
         return () => listeners.delete(handler);
       }

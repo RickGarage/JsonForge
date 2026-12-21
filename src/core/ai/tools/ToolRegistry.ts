@@ -9,10 +9,13 @@ import { AiToolDefinition } from "../types";
 import { ToolContext, ToolDefinition, ToolResult, validateArguments, errorResult } from "./types";
 
 export class ToolRegistry {
+  private versionCounter = 0;
+  private toolsCache: { version: number; tools: AiToolDefinition[] } | null = null;
   private readonly tools = new Map<string, ToolDefinition>();
   private readonly completionListeners = new Set<() => void>();
 
   public register(tool: ToolDefinition): void {
+    this.versionCounter += 1;
     if (this.tools.has(tool.name)) throw new Error(`Tool already registered: ${tool.name}`);
     this.tools.set(tool.name, tool);
     this.notify();
@@ -45,12 +48,20 @@ export class ToolRegistry {
   }
 
   /** The wire definitions sent to the model. */
+  /**
+   * Tool schemas for provider requests. Cached and only rebuilt when the
+   * registry changes (tools are static metadata - rebuilding per request
+   * was pure waste). Invalidated on register().
+   */
   public toAiTools(): AiToolDefinition[] {
-    return this.list().map(tool => ({
+    if (this.toolsCache && this.toolsCache.version === this.versionCounter) return this.toolsCache.tools;
+    const tools = this.list().map(tool => ({
       name: tool.name,
       description: tool.description,
       parameters: tool.inputSchema as unknown as Record<string, unknown>
     }));
+    this.toolsCache = { version: this.versionCounter, tools };
+    return tools;
   }
 
   /** On-registry notification so the UI can rebuild its tool catalog badge. */

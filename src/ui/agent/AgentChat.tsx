@@ -11,6 +11,8 @@ import {
   MessageSquarePlus,
   RefreshCw,
   Send,
+  Activity,
+  ClipboardCopy,
   Settings,
   ShieldAlert,
   Square,
@@ -24,6 +26,8 @@ import { AiMessage, AiToolCall } from "../../core/ai/types";
 import { summarizeArguments } from "../../core/ai/AgentService";
 import { summarizeToolResult } from "../../core/ai/toolSummaries";
 import { useUiStore } from "../../state/uiStore";
+import { buildSafeDiagnostics, useReliabilityStore } from "../../state/reliabilityStore";
+import { ProviderHealthPanel, providerErrorCategoryLabel } from "./ProviderHealthPanel";
 
 interface Props {
   onOpenSettings(): void;
@@ -60,6 +64,10 @@ export function AgentChat({ onOpenSettings, variant = "dock", draft: controlledD
   const clearConversation = useAgentStore(s => s.clearConversation);
   const init = useAgentStore(s => s.init);
   const clearProviderMessage = useAgentStore(s => s.clearProviderMessage);
+  const reliabilityInit = useReliabilityStore(s => s.init);
+  const reliabilitySettings = useReliabilityStore(s => s.settings);
+  const reliabilitySnapshot = useReliabilityStore(s => s.snapshot);
+  const reliabilityHistory = useReliabilityStore(s => s.history);
 
   const [internalDraft, setInternalDraft] = useState("");
   const draft = controlledDraft ?? internalDraft;
@@ -68,6 +76,8 @@ export function AgentChat({ onOpenSettings, variant = "dock", draft: controlledD
     onDraftChange?.(value);
   };
   const [showSessions, setShowSessions] = useState(false);
+  const [showHealth, setShowHealth] = useState(false);
+  const [diagCopied, setDiagCopied] = useState(false);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [timelineOpen, setTimelineOpen] = useState(true);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -75,7 +85,8 @@ export function AgentChat({ onOpenSettings, variant = "dock", draft: controlledD
 
   useEffect(() => {
     void init();
-  }, [init]);
+    void reliabilityInit();
+  }, [init, reliabilityInit]);
 
   const running = snapshot.status !== "idle";
   const activeProvider = useMemo(
@@ -371,13 +382,50 @@ export function AgentChat({ onOpenSettings, variant = "dock", draft: controlledD
             <AlertTriangle size={14} strokeWidth={2} />
             <div>
               <div>{snapshot.error}</div>
-              <button type="button" className="jf-btn jf-agent__retry" onClick={() => void retry()} disabled={running}>
-                <RefreshCw size={12} strokeWidth={2} /> Retry
-              </button>
+              <div className="jf-agent__error-meta">
+                {providerErrorCategoryLabel(snapshot.errorCategory)}
+                {activeProvider ? ` · ${activeProvider.name} · ${activeProvider.model}` : ""}
+                {snapshot.errorCategory === "billing"
+                  ? " · Retrying won't help until billing/balance is fixed."
+                  : snapshot.errorCategory === "auth"
+                    ? " · Update the API key in AI settings."
+                    : snapshot.errorCategory === "throttled"
+                      ? " · Automatic retries already waited; Retry runs the same provider/model again."
+                      : ""}
+              </div>
+              <span className="jf-agent__error-actions">
+                <button type="button" className="jf-btn jf-agent__retry" onClick={() => void retry()} disabled={running}>
+                  <RefreshCw size={12} strokeWidth={2} /> Retry
+                </button>
+                <button
+                  type="button"
+                  className="jf-btn jf-btn--ghost jf-agent__retry"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(
+                        buildSafeDiagnostics({
+                          settings: reliabilitySettings,
+                          snapshot: reliabilitySnapshot,
+                          history: reliabilityHistory
+                        })
+                      );
+                      setDiagCopied(true);
+                      setTimeout(() => setDiagCopied(false), 2000);
+                    } catch {
+                      /* clipboard unavailable */
+                    }
+                  }}
+                  title="Copy redacted diagnostics (no API keys, no prompts)"
+                >
+                  <ClipboardCopy size={12} strokeWidth={2} /> {diagCopied ? "Copied" : "Copy safe diagnostics"}
+                </button>
+              </span>
             </div>
           </div>
         )}
       </div>
+
+      {showHealth && <ProviderHealthPanel />}
 
       <div className="jf-agent__composer">
         <textarea
@@ -403,7 +451,28 @@ export function AgentChat({ onOpenSettings, variant = "dock", draft: controlledD
           <span className="jf-agent__status-line">
             {snapshot.statusLine ?? (snapshot.status === "idle" ? "Ready" : "")}
             {running && snapshot.iteration > 0 ? ` · step ${snapshot.iteration}/${snapshot.maxIterations}` : ""}
+            {snapshot.contextTokens > 0 && (
+              <span
+                className={
+                  "jf-agent__context-tokens" +
+                  (snapshot.contextTokens >= reliabilitySettings.contextWarningTokens ? " jf-agent__context-tokens--warn" : "")
+                }
+                title={`Estimated context size of the last request (~${snapshot.contextTokens.toLocaleString()} tokens). Older history is compacted automatically past the configured threshold.`}
+              >
+                {" "}
+                · ~{snapshot.contextTokens.toLocaleString()} ctx tokens
+              </span>
+            )}
           </span>
+          <button
+            type="button"
+            className="jf-btn jf-btn--ghost jf-agent__health-toggle"
+            onClick={() => setShowHealth(prev => !prev)}
+            aria-pressed={showHealth}
+            title="Provider health, queue and usage"
+          >
+            <Activity size={12} strokeWidth={2} /> Health
+          </button>
           {running ? (
             <button type="button" className="jf-btn jf-agent__stop" onClick={cancel} title="Stop generation">
               <Square size={12} strokeWidth={2} fill="currentColor" /> Stop

@@ -6,6 +6,7 @@
  * DOM APIs are used, and the API key never appears in any thrown error.
  */
 import { SseParser } from "./SseParser";
+import { parseRetryAfterMs } from "./reliability/RetryManager";
 import {
   AiChatRequest,
   AiChatRequestMessage,
@@ -13,6 +14,7 @@ import {
   AiProviderConfig,
   AiProviderError,
   AiStreamEvent,
+  AiTokenUsage,
   AiToolCall,
   normalizeBaseUrl,
   parseProxyUrl,
@@ -36,9 +38,34 @@ interface WireChoiceDelta {
   tool_calls?: WireToolCall[];
 }
 
+interface WireUsage {
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  total_tokens?: number;
+}
+
 interface WireChunk {
+  usage?: WireUsage;
   choices?: Array<{ delta?: WireChoiceDelta; message?: WireChoiceDelta; finish_reason?: string | null }>;
   error?: { message?: string; type?: string; code?: string | number };
+}
+
+function toTokenUsage(wire: WireUsage | undefined): AiTokenUsage | undefined {
+  if (!wire) return undefined;
+  const usage: AiTokenUsage = {};
+  if (typeof wire.prompt_tokens === "number") usage.promptTokens = wire.prompt_tokens;
+  if (typeof wire.completion_tokens === "number") usage.completionTokens = wire.completion_tokens;
+  if (typeof wire.total_tokens === "number") usage.totalTokens = wire.total_tokens;
+  return usage.promptTokens === undefined && usage.completionTokens === undefined && usage.totalTokens === undefined ? undefined : usage;
+}
+
+/** Snapshot of response headers (lower-cased names) for the reliability layer. */
+function headersRecord(response: Response): Record<string, string> {
+  const out: Record<string, string> = {};
+  response.headers.forEach((value, key) => {
+    out[key.toLowerCase()] = value;
+  });
+  return out;
 }
 
 /** Builds the wire body for a chat request. */
@@ -58,6 +85,11 @@ export function buildChatRequestBody(
       function: { name: tool.name, description: tool.description, parameters: tool.parameters }
     }));
     body["tool_choice"] = "auto";
+  }
+  // Ask for a final usage chunk on streams when the provider config allows
+  // it (OpenAI-standard; providers that ignore it simply omit usage).
+  if (stream && config.requestStreamUsage !== false) {
+    body["stream_options"] = { include_usage: true };
   }
   const temperature = request.temperature ?? config.temperature;
   if (typeof temperature === "number" && Number.isFinite(temperature)) body["temperature"] = temperature;
@@ -155,10 +187,21 @@ async function readErrorBody(response: Response): Promise<string> {
     const text = await response.text();
     if (!text) return "";
     try {
-      const parsed = JSON.parse(text) as { error?: { message?: string } | string; message?: string };
+      const parsed = JSON.parse(text) as {
+        error?: { message?: string; code?: string | number; type?: string } | string;
+        message?: string;
+        code?: string | number;
+      };
+      const codeOf = (v: string | number | undefined): string => (v === undefined ? "" : String(v));
       if (typeof parsed.error === "string") return parsed.error;
-      if (parsed.error && typeof parsed.error === "object" && parsed.error.message) return parsed.error.message;
-      if (typeof parsed.message === "string") return parsed.message;
+      if (parsed.error && typeof parsed.error === "object" && parsed.error.message) {
+        const code = codeOf(parsed.error.code) || codeOf(parsed.error.type);
+        return code && !parsed.error.message.includes(code) ? `${parsed.error.message} (${code})` : parsed.error.message;
+      }
+      if (typeof parsed.message === "string") {
+        const code = codeOf(parsed.code);
+        return code && !parsed.message.includes(code) ? `${parsed.message} (${code})` : parsed.message;
+      }
     } catch {
       /* not JSON - fall through to the raw text */
     }
@@ -235,10 +278,20 @@ export async function* streamChatCompletion(
 
   if (!response.ok) {
     const detail = await readErrorBody(response);
+    const headers = headersRecord(response);
     timeout.dispose();
-    yield { type: "error", message: toProviderError(response.status, detail).message };
+    yield { type: "meta", status: response.status, headers };
+    yield {
+      type: "error",
+      message: toProviderError(response.status, detail).message,
+      status: response.status,
+      retryAfterMs: parseRetryAfterMs(response.headers.get("retry-after") ?? headers["retry-after"]),
+      safeToReplay: true
+    };
     return;
   }
+
+  yield { type: "meta", status: response.status, headers: headersRecord(response) };
 
   const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
 
@@ -254,6 +307,8 @@ export async function* streamChatCompletion(
       }
       const calls = normalizeToolCalls(message.tool_calls ?? []);
       if (calls.length > 0) yield { type: "tool-calls", calls };
+      const usage = toTokenUsage(doc.usage);
+      if (usage) yield { type: "usage", usage };
       yield { type: "done", finishReason: choice?.finish_reason ?? null };
     } catch (error) {
       yield { type: "error", message: `Invalid response from AI provider: ${describeUnknown(error)}` };
@@ -291,6 +346,11 @@ export async function* streamChatCompletion(
       return;
     }
     if (chunk.error?.message) throw new AiProviderError("server", chunk.error.message);
+    const chunkUsage = toTokenUsage(chunk.usage);
+    if (chunkUsage) {
+      sawAnything = true;
+      out.push({ type: "usage", usage: chunkUsage });
+    }
     const choice = chunk.choices?.[0];
     if (!choice) return;
     if (choice.finish_reason) finishReason = choice.finish_reason;
@@ -471,6 +531,7 @@ export async function testProviderConnection(
   fetchFn: ProviderFetch = defaultFetch
 ): Promise<AiConnectionTestResult> {
   const started = Date.now();
+  let lastHeaders: Record<string, string> | undefined;
   for await (const event of streamChatCompletion(
     { ...config, timeoutMs: Math.min(config.timeoutMs ?? DEFAULT_TIMEOUT_MS, 30_000) },
     {
@@ -482,12 +543,18 @@ export async function testProviderConnection(
     signal,
     fetchFn
   )) {
-    if (event.type === "error") return { ok: false, message: event.message };
+    if (event.type === "error") {
+      return { ok: false, message: event.message, status: event.status, category: event.category, retryAfterMs: event.retryAfterMs };
+    }
+    if (event.type === "meta") {
+      lastHeaders = event.headers;
+      continue;
+    }
     if (event.type === "text-delta") {
-      return { ok: true, message: "Connected", latencyMs: Date.now() - started, reply: event.delta.trim() };
+      return { ok: true, message: "Connected", latencyMs: Date.now() - started, reply: event.delta.trim(), headers: lastHeaders };
     }
     if (event.type === "done") {
-      return { ok: true, message: "Connected", latencyMs: Date.now() - started };
+      return { ok: true, message: "Connected", latencyMs: Date.now() - started, headers: lastHeaders };
     }
   }
   return { ok: false, message: "No response from the AI provider." };

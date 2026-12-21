@@ -7,6 +7,11 @@
  * lifetime of the tab and only non-secret metadata is written to localStorage.
  */
 import { streamChatCompletion, testProviderConnection } from "./AiProviderClient";
+import { ReliabilityRuntime } from "./reliability/ReliabilityRuntime";
+import type { ReliabilitySnapshotBundle } from "./reliability/ReliabilityRuntime";
+import type { ReliabilityEvent } from "./reliability/ReliableProviderClient";
+import { classifyProviderError } from "./reliability/RetryManager";
+import { withCatalogPricing } from "./providers/TokenRouter";
 import {
   AiChatRequest,
   AiConnectionTestResult,
@@ -15,6 +20,8 @@ import {
   AiProviderInfo,
   AiProviderStoreState,
   AiStreamEvent,
+  ReliabilitySettings,
+  credentialFingerprint,
   isRedactedProxyUrl,
   parseProxyUrl,
   proxyModeOf,
@@ -39,9 +46,27 @@ interface AiBridgeApi {
   setActive(id: string | null): Promise<void>;
   clearApiKey(id: string): Promise<void>;
   testConnection(request: { providerId?: string; config?: AiProviderConfig }): Promise<AiConnectionTestResult>;
-  chat(runId: string, providerId: string, request: AiChatRequest): Promise<void>;
+  chat(runId: string, providerId: string, request: AiChatRequest, context?: ChatRunContext): Promise<void>;
   cancel(runId: string): Promise<void>;
-  onEvent(handler: (payload: { runId: string; event: AiStreamEvent }) => void): () => void;
+  onEvent(handler: (payload: { runId: string; event: AiStreamEvent | null; ended?: boolean }) => void): () => void;
+  setReliabilitySettings?(settings: Partial<ReliabilitySettings>): Promise<void>;
+  getReliabilitySnapshot?(): Promise<ReliabilitySnapshotBundle>;
+  clearReliabilityStats?(): Promise<ReliabilitySnapshotBundle>;
+  onReliabilityEvent?(handler: (event: ReliabilityEvent) => void): () => void;
+}
+
+/** Scheduling context attached to every chat run (priority + owning task). */
+export interface ChatRunContext {
+  priority?: 1 | 2 | 3 | 4 | 5;
+  taskId?: string;
+}
+
+/** Maps a connection-probe result to a scheduler lease outcome. */
+function probeOutcome(result: AiConnectionTestResult) {
+  if (result.ok) return { kind: "success" } as const;
+  const info = classifyProviderError({ status: result.status, message: result.message, networkError: result.status === undefined });
+  if (info.category === "throttled") return { kind: "throttled", retryAfterMs: result.retryAfterMs } as const;
+  return { kind: "error", category: info.category, status: result.status } as const;
 }
 
 function electronApi(): AiBridgeApi | null {
@@ -137,7 +162,8 @@ class WebProviderStore {
       proxyUrl: redactProxyUrl(provider.proxyUrl),
       proxyMode: proxyModeOf(provider.proxyUrl),
       hasApiKey: Boolean(provider.apiKey && provider.apiKey.length > 0),
-      secure: false
+      secure: false,
+      credentialFingerprint: credentialFingerprint(provider.baseUrl, provider.apiKey)
     }));
   }
 
@@ -179,7 +205,12 @@ class WebProviderStore {
       timeoutMs: input.timeoutMs,
       extraHeaders: input.extraHeaders,
       chatPath: input.chatPath,
-      protocol: "openai-compatible"
+      protocol: "openai-compatible",
+      requestStreamUsage: input.requestStreamUsage,
+      inputPricePer1M: input.inputPricePer1M,
+      outputPricePer1M: input.outputPricePer1M,
+      capabilities: input.capabilities,
+      lastCompatibilityTestAt: input.lastCompatibilityTestAt
     };
     this.providers.set(id, next);
     if (!this.activeId) this.activeId = id;
@@ -211,21 +242,85 @@ export class AiCredentialBridge {
   private readonly electron: AiBridgeApi | null;
   private readonly runs = new Map<string, RunStream>();
   private eventUnsubscribe: (() => void) | null = null;
+  private reliabilityEventUnsubscribe: (() => void) | null = null;
+  private readonly reliabilityListeners = new Set<(event: ReliabilityEvent) => void>();
+  /**
+   * Web-build reliability runtime (the Electron build's runtime lives in the
+   * main process). Both wrap the identical transport; scheduling, retries
+   * and usage accounting behave the same in either realm.
+   */
+  private readonly runtime: ReliabilityRuntime | null;
 
   public constructor() {
     this.electron = electronApi();
     this.web = this.electron ? null : new WebProviderStore();
+    this.runtime = this.electron
+      ? null
+      : new ReliabilityRuntime({ onEvent: event => this.emitReliabilityEvent(event) });
     if (this.electron) {
       this.eventUnsubscribe = this.electron.onEvent(payload => {
         const stream = this.runs.get(payload.runId);
         if (!stream) return;
+        // Only the explicit terminal marker closes the stream: intermediate
+        // error events belong to automatic retries that may still recover.
+        if (payload.ended || payload.event === null) {
+          stream.close();
+          this.runs.delete(payload.runId);
+          return;
+        }
         stream.push(payload.event);
-        if (payload.event.type === "done" || payload.event.type === "error") {
+        // A completed stream is terminal too (the reliable client returns
+        // immediately after `done`); error events are NOT terminal because
+        // an automatic retry may still follow.
+        if (payload.event.type === "done") {
           stream.close();
           this.runs.delete(payload.runId);
         }
       });
+      this.reliabilityEventUnsubscribe = this.electron.onReliabilityEvent?.(event => {
+        this.emitReliabilityEvent(event);
+      }) ?? null;
     }
+  }
+
+  private emitReliabilityEvent(event: ReliabilityEvent): void {
+    for (const listener of this.reliabilityListeners) {
+      try {
+        listener(event);
+      } catch {
+        /* a broken listener must not break streaming */
+      }
+    }
+  }
+
+  /** Subscribes to reliability events (throttling, retries, budgets...). */
+  public onReliabilityEvent(handler: (event: ReliabilityEvent) => void): () => void {
+    this.reliabilityListeners.add(handler);
+    return () => this.reliabilityListeners.delete(handler);
+  }
+
+  /** Pushes UI-owned reliability settings to whichever realm runs them. */
+  public async setReliabilitySettings(settings: Partial<ReliabilitySettings>): Promise<void> {
+    if (this.electron) {
+      await this.electron.setReliabilitySettings?.(settings);
+      return;
+    }
+    this.runtime?.setSettings(settings);
+  }
+
+  public async getReliabilitySnapshot(): Promise<ReliabilitySnapshotBundle> {
+    if (this.electron && this.electron.getReliabilitySnapshot) {
+      return await this.electron.getReliabilitySnapshot();
+    }
+    return this.runtime!.snapshot();
+  }
+
+  public async clearReliabilityStats(): Promise<ReliabilitySnapshotBundle> {
+    if (this.electron && this.electron.clearReliabilityStats) {
+      return await this.electron.clearReliabilityStats();
+    }
+    this.runtime?.clearStats();
+    return this.runtime!.snapshot();
   }
 
   public isSecure(): boolean {
@@ -269,11 +364,31 @@ export class AiCredentialBridge {
     if (this.electron) return await this.electron.testConnection(request);
     const config = request.config ?? (request.providerId ? this.web!.get(request.providerId) : undefined);
     if (!config) return { ok: false, message: "Provider not found." };
-    return await testProviderConnection(config);
+    const effective = withCatalogPricing(config);
+    if (!this.runtime) return await testProviderConnection(effective);
+    try {
+      return await this.runtime.withLease(effective, { priority: 4 }, async ({ observeHeaders }) => {
+        const result = await testProviderConnection(effective);
+        if (result.headers) observeHeaders(result.headers);
+        return { value: result, outcome: probeOutcome(result) };
+      });
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : String(error) };
+    }
   }
 
-  /** Streams a chat completion for a stored provider. */
-  public async *chat(providerId: string, request: AiChatRequest, signal?: AbortSignal): AsyncGenerator<AiStreamEvent> {
+  /**
+   * Streams a chat completion for a stored provider. In Electron the main
+   * process schedules/retries the run; in the web build the local runtime
+   * does. Either way the configured provider/model/credentials/proxy are
+   * reused verbatim on every attempt.
+   */
+  public async *chat(
+    providerId: string,
+    request: AiChatRequest,
+    signal?: AbortSignal,
+    context?: ChatRunContext
+  ): AsyncGenerator<AiStreamEvent> {
     if (this.electron) {
       // The run id is minted here so events pushed by the main process before
       // the invoke resolves still find their stream.
@@ -293,7 +408,7 @@ export class AiCredentialBridge {
         signal.addEventListener("abort", onAbort, { once: true });
       }
       try {
-        await this.electron.chat(runId, providerId, request);
+        await this.electron.chat(runId, providerId, request, context);
         for await (const event of stream.events()) yield event;
       } catch (error) {
         yield { type: "error", message: error instanceof Error ? error.message : String(error) };
@@ -316,11 +431,24 @@ export class AiCredentialBridge {
       };
       return;
     }
-    yield* streamChatCompletion(config, request, signal);
+    const effective = withCatalogPricing(config);
+    if (!this.runtime) {
+      yield* streamChatCompletion(effective, request, signal);
+      return;
+    }
+    yield* this.runtime.streamChatCompletion(
+      effective,
+      request,
+      (cfg, req, sig) => streamChatCompletion(cfg, req, sig),
+      { signal, context: { priority: context?.priority ?? 1, taskId: context?.taskId } }
+    );
   }
 
   public dispose(): void {
     this.eventUnsubscribe?.();
     this.eventUnsubscribe = null;
+    this.reliabilityEventUnsubscribe?.();
+    this.reliabilityEventUnsubscribe = null;
+    this.runtime?.dispose();
   }
 }

@@ -13,6 +13,7 @@ import { app, safeStorage } from "electron";
 import { mkdir, readFile, writeFile, rename } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  credentialFingerprint,
   isRedactedProxyUrl,
   parseProxyUrl,
   proxyModeOf,
@@ -37,6 +38,11 @@ export interface AiProviderConfig {
   extraHeaders?: Record<string, string>;
   chatPath?: string;
   protocol?: "openai-compatible";
+  requestStreamUsage?: boolean;
+  inputPricePer1M?: number;
+  outputPricePer1M?: number;
+  capabilities?: import("../../src/core/ai/providers/TokenRouter").ModelCapabilityProfile;
+  lastCompatibilityTestAt?: number;
 }
 
 export interface AiProviderInfo extends Omit<AiProviderConfig, "apiKey"> {
@@ -45,6 +51,8 @@ export interface AiProviderInfo extends Omit<AiProviderConfig, "apiKey"> {
   /** Proxy URL with the password redacted, for display in the renderer. */
   proxyUrl?: string;
   proxyMode: "direct" | "system" | "http" | "https" | "socks5" | "socks4";
+  /** Non-secret grouping fingerprint for shared rate-limit budgets. */
+  credentialFingerprint?: string;
 }
 
 export interface AiProviderStoreState {
@@ -253,6 +261,7 @@ export class AiProviderStore {
       ...rest,
       proxyUrl,
       proxyMode: proxyModeOf(proxyUrl),
+      credentialFingerprint: credentialFingerprint(provider.baseUrl, apiKey),
       hasApiKey: Boolean(apiKey && apiKey.length > 0),
       secure: this.secureAvailable() && !this.sessionKeys.has(provider.id)
     };
