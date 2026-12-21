@@ -211,6 +211,11 @@ export interface ParsedProxyUrl {
  * with a readable message otherwise. The returned `url` never contains the
  * password - credentials are returned separately so callers can store them
  * through the secure credential path.
+ *
+ * NOTE: parsing is scheme-generic. Whether the *desktop* networking stack
+ * (Chromium via Electron) can actually honour the URL is a separate question
+ * - see {@link assertProxySupportedByPlatform}. In particular Chromium's
+ * SOCKS4/SOCKS5 support is unauthenticated.
  */
 export function parseProxyUrl(input: string): ParsedProxyUrl {
   const trimmed = input.trim();
@@ -244,6 +249,42 @@ export function parseProxyUrl(input: string): ParsedProxyUrl {
     host: url.hostname,
     port
   };
+}
+
+/**
+ * Throws when the desktop app cannot honour this proxy URL, with a message
+ * the user can act on. Enforced both when saving provider settings in the
+ * renderer and again in the Electron main process before any request is
+ * sent (defence in depth - a stored config predating this check must fail
+ * loudly here, never silently connect without/with the wrong proxy).
+ *
+ * Chromium (and therefore Electron's `session.setProxy()`) supports
+ * unauthenticated SOCKS4/SOCKS5 and HTTP/HTTPS proxies with credentials via
+ * the `login` event. It does NOT support SOCKS username/password
+ * authentication, so an authenticated SOCKS URL is rejected instead of
+ * being quietly downgraded.
+ */
+export function assertProxySupportedByPlatform(proxyUrl: string | undefined | null): void {
+  if (!proxyUrl?.trim()) return;
+  const parsed = parseProxyUrl(proxyUrl);
+  if (parsed.password === "***") {
+    // A redacted password must never reach the network layer.
+    throw new AiProviderError(
+      "config",
+      "The proxy URL still contains a redacted password (***). Re-enter the proxy password so it can be stored securely, then save again."
+    );
+  }
+  if (
+    (parsed.mode === "socks5" || parsed.mode === "socks4") &&
+    (parsed.username !== undefined || parsed.password !== undefined)
+  ) {
+    throw new AiProviderError(
+      "config",
+      "SOCKS proxy authentication is not supported: the desktop networking stack (Chromium SOCKS) is unauthenticated. " +
+        "Use an unauthenticated socks5:// URL without credentials (e.g. socks5://127.0.0.1:20170), " +
+        "or use an http:// proxy URL with credentials."
+    );
+  }
 }
 
 /** Validates a proxy URL and returns its normalised form (with credentials). */

@@ -47,12 +47,23 @@ canvas control) on top of the existing element tools.
   tools instead of manual steps.
 * **Per-provider proxy support** (direct/system/HTTP/HTTPS/SOCKS5, e.g.
   `socks5://127.0.0.1:20170`). Each provider gets an isolated Electron session
-  (`setProxy` + same-session `fetch`) in the main process; chat streaming, tool
-  loops, connection tests and cancellation all run through it. Proxy passwords
-  are encrypted with `safeStorage` like API keys and never shown unredacted.
-  A failed proxy produces a clear error - never a silent direct fallback. The
-  web build cannot route through a proxy (the browser controls networking) and
-  explains this in settings while keeping the configuration.
+  in the main process; `setProxy()` is awaited before any request is issued
+  (configuration failures reject loudly and no traffic is sent), changes are
+  serialised per provider with pooled connections closed, and chat streaming,
+  tool loops, connection tests and cancellation all run through that session.
+  `session.fetch()` proxying is verified in the packaged-app smoke tests
+  against a real local SOCKS5 server (streaming, tool calls, cancellation,
+  config change, provider isolation, dead-proxy = zero direct requests).
+  Chromium's SOCKS stack is unauthenticated, so authenticated SOCKS URLs are
+  rejected with a clear message instead of being silently downgraded; HTTP/
+  HTTPS proxy credentials are answered by Electron's `login` handler with
+  per-provider conflict detection (two providers sharing an endpoint with
+  different credentials are refused rather than risking mixed-up secrets).
+  Proxy passwords are encrypted with `safeStorage` like API keys and never
+  shown unredacted. A failed proxy produces a clear error - never a silent
+  direct fallback. The web build cannot route through a proxy (the browser
+  controls networking) and explains this in settings while keeping the
+  configuration.
 * **Notification center**. In-app bell with unread badge, history with
   timestamps and categories, mark read/all-read/clear, and preferences
   (native notifications on/off, all vs important-only). Agent lifecycle events
@@ -62,9 +73,11 @@ canvas control) on top of the existing element tools.
   Windows, macOS) via the main process; clicking one foregrounds JsonForge and
   opens the related conversation/task. The web build falls back to browser
   notifications or silently to the in-app center.
-* Tests: 185 tests (up from 127) including a local SOCKS5 proxy suite
-  (streaming, tool calls, connection tests, cancellation, authenticated
-  proxies, no-direct-fallback, per-provider isolation), the mandatory
+* Tests: 198 tests (up from 127) including generic injectable-transport
+  SOCKS5 tests (a Node test double, clearly labelled as not the Electron
+  stack), Electron session-pool unit tests with a mocked session, and
+  packaged-app smoke checks that drive the real Chromium SOCKS5/HTTP-proxy
+  path, plus the mandatory
   fresh-start Score HUD end-to-end scenario, capability/template registry
   checks, lifecycle/preset/canvas/file/world/notification coverage, and
   React workspace/notification-center UI tests. No paid credentials needed.

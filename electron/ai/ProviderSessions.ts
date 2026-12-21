@@ -8,15 +8,37 @@
  * affects another provider or the rest of the app. The default (window)
  * session is never touched.
  *
- * Proxy credentials from the proxy URL are kept here in the main process
- * only: the proxy rule handed to Chromium contains no userinfo, and the
- * `login` event handler answers proxy-auth challenges from an in-memory map
- * keyed by host:port. Nothing is logged.
+ * Reliability rules (a proxy must never be half-configured or silently
+ * bypassed):
+ * - `getFetch()` is ASYNC. `session.setProxy()` is awaited before any fetch
+ *   function is handed out; a configuration failure rejects the promise and
+ *   NO request is issued (explicit direct mode is the only way to go direct).
+ * - Configuration changes are serialised per provider: concurrent callers
+ *   queue behind the in-flight `setProxy()`, so a request can never race
+ *   ahead on a stale/unconfigured session. After applying new rules the
+ *   session's pooled connections are closed (`closeAllConnections()`), so
+ *   no keep-alive socket bound to the old proxy can be reused.
+ * - A fetch handed out for signature N refuses to run once the provider's
+ *   applied signature has moved on - it fails loudly instead of quietly
+ *   using whatever the session happens to be configured with now.
+ *
+ * Credentials: proxy rules handed to Chromium never contain userinfo. For
+ * HTTP/HTTPS proxies the credentials live in the main process only and are
+ * answered by Electron's app-level `login` handler, matched by proxy
+ * host:port against the pool's per-provider entries. Electron fires
+ * `login` on `app` only (Session has no such event), so isolation is
+ * enforced differently: if two providers point at the same proxy endpoint
+ * with DIFFERENT credentials, the later configuration is rejected with a
+ * clear error instead of letting Chromium mix the challenges up (no
+ * credential ever crosses between providers). Chromium's SOCKS4/SOCKS5
+ * stack is unauthenticated - authenticated SOCKS URLs are rejected up
+ * front (see `assertProxySupportedByPlatform`) rather than silently
+ * downgraded. Nothing credential-bearing is logged.
  */
 import { app, session } from "electron";
 import type { Session } from "electron";
-import { parseProxyUrl } from "../../src/core/ai/types";
-import type { AiProviderConfig } from "../../src/core/ai/types";
+import { parseProxyUrl, redactProxyUrl, assertProxySupportedByPlatform, rebuildProxyUrl, AiProviderError } from "../../src/core/ai/types";
+import type { AiProviderConfig, ParsedProxyUrl } from "../../src/core/ai/types";
 import type { ProviderFetch } from "../../src/core/ai/AiProviderClient";
 
 interface ProxyCredentials {
@@ -24,6 +46,29 @@ interface ProxyCredentials {
   port: number;
   username?: string;
   password?: string;
+}
+
+interface ProxyTarget {
+  /** Full normalised URL incl. credentials ("" = explicit direct). */
+  signature: string;
+  /** Chromium proxy rules (never contain userinfo). */
+  rules: string;
+  /** Redacted URL for error messages. */
+  redacted?: string;
+  /** Credentials for the login handler (HTTP/HTTPS auth only). */
+  credentials: ProxyCredentials | null;
+}
+
+interface SessionEntry {
+  ses: Session;
+  /** Serialises setProxy() applications for this provider. */
+  chain: Promise<void>;
+  /** Signature currently applied to the Chromium session (undefined = none). */
+  appliedSignature?: string;
+  /** Fetch bound to appliedSignature; dropped on any config change. */
+  fetchFn?: ProviderFetch;
+  /** Credentials for THIS session's proxy only. */
+  credentials: ProxyCredentials | null;
 }
 
 /**
@@ -36,75 +81,209 @@ export function buildProxyRules(proxyUrl: string): string {
   return `${parsed.mode}://${parsed.host}:${parsed.port}`;
 }
 
-/** Extracts proxy credentials (host/port/user/pass) from a full proxy URL. */
+/**
+ * Extracts usable proxy credentials for the Electron login handler.
+ * Only HTTP/HTTPS proxies can authenticate in Chromium; for SOCKS modes
+ * credentials are unusable (and rejected by `describeProxyConfig`), so this
+ * returns null there. Pure function, unit tested.
+ */
 export function proxyCredentialsOf(config: AiProviderConfig): ProxyCredentials | null {
   if (!config.proxyUrl?.trim()) return null;
   try {
     const parsed = parseProxyUrl(config.proxyUrl);
+    if (parsed.mode !== "http" && parsed.mode !== "https") return null;
+    if (parsed.username === undefined && parsed.password === undefined) return null;
     return { host: parsed.host, port: parsed.port, username: parsed.username, password: parsed.password };
   } catch {
     return null;
   }
 }
 
+/**
+ * Validates a provider's proxy config and describes the target Chromium
+ * state. Throws `AiProviderError` (config) for invalid URLs and for
+ * configurations the Electron stack cannot honour (authenticated SOCKS,
+ * redacted passwords) - callers must surface this, never fall back.
+ */
+export function describeProxyConfig(config: AiProviderConfig): ProxyTarget {
+  const raw = config.proxyUrl?.trim() ?? "";
+  if (!raw) {
+    // Explicit direct mode - the ONLY way a provider connects without a proxy.
+    return { signature: "", rules: "direct://", credentials: null };
+  }
+  assertProxySupportedByPlatform(raw);
+  const parsed: ParsedProxyUrl = parseProxyUrl(raw);
+  return {
+    signature: rebuildProxyUrl(parsed),
+    rules: `${parsed.mode}://${parsed.host}:${parsed.port}`,
+    redacted: redactProxyUrl(raw),
+    credentials: proxyCredentialsOf(config)
+  };
+}
+
 function partitionFor(providerId: string): string {
   return `ai-provider-${providerId.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
 }
 
+/** Scrubs a credential out of a message that is about to be shown/logged. */
+function scrub(text: string, secret: string | undefined): string {
+  return secret ? text.split(secret).join("***") : text;
+}
+
 export class ProviderSessionPool {
-  private readonly sessions = new Map<string, { ses: Session; signature: string }>();
-  private readonly credentials = new Map<string, ProxyCredentials>();
+  private readonly sessions = new Map<string, SessionEntry>();
   private loginHandlerAttached = false;
 
   /**
-   * Returns the fetch implementation bound to the provider's session,
-   * (re)configuring its proxy when the provider's proxy URL changed.
+   * Returns a fetch bound to the provider's session, (re)configuring its
+   * proxy first. The returned promise resolves only after `setProxy()` has
+   * succeeded for the provider's CURRENT configuration; it rejects (with no
+   * request issued) when the proxy cannot be configured.
    */
-  public getFetch(config: AiProviderConfig): ProviderFetch {
-    this.attachLoginHandler();
-    const creds = proxyCredentialsOf(config);
-    if (creds) this.credentials.set(`${creds.host}:${creds.port}`, creds);
-
-    const partition = partitionFor(config.id);
-    const signature = config.proxyUrl?.trim() ?? "";
-    let entry = this.sessions.get(config.id);
-    if (!entry) {
-      entry = { ses: session.fromPartition(partition, { cache: false }), signature: "" };
-      this.sessions.set(config.id, entry);
-    }
-    if (entry.signature !== signature) {
-      entry.signature = signature;
-      if (signature) {
-        void entry.ses.setProxy({ proxyRules: buildProxyRules(signature) }).catch(() => undefined);
-      } else {
-        // Direct connection: clear any previously configured proxy rules.
-        void entry.ses.setProxy({ proxyRules: "direct://" }).catch(() => undefined);
-      }
-    }
-    const ses = entry.ses;
-    return (url, init) => ses.fetch(url, init);
+  public async getFetch(config: AiProviderConfig): Promise<ProviderFetch> {
+    const target = describeProxyConfig(config);
+    this.ensureLoginHandler();
+    const entry = this.entryFor(config.id);
+    // Record intent synchronously so conflict detection below sees
+    // concurrent configurations from other providers, then reject
+    // ambiguous credential sharing before anything is applied.
+    entry.credentials = target.credentials;
+    this.assertNoCredentialConflict(config, target);
+    // Serialise configuration per provider: a second caller with a changed
+    // proxy waits for the in-flight setProxy() instead of racing it.
+    const task = entry.chain.then(() => this.applyTarget(entry, config, target));
+    entry.chain = task.then(
+      () => undefined,
+      () => undefined
+    );
+    return task;
   }
 
-  /** Drops a provider's session (recreated lazily on next use). */
+  /** Drops a provider's session state (recreated lazily on next use). */
   public invalidate(providerId: string): void {
+    const entry = this.sessions.get(providerId);
+    if (!entry) return;
     this.sessions.delete(providerId);
+    entry.credentials = null;
+    entry.fetchFn = undefined;
+    entry.appliedSignature = undefined;
+    try {
+      entry.ses.closeAllConnections();
+    } catch {
+      /* best effort - the session is being discarded anyway */
+    }
   }
 
   public dispose(): void {
+    for (const entry of this.sessions.values()) {
+      entry.credentials = null;
+      entry.fetchFn = undefined;
+      try {
+        entry.ses.closeAllConnections();
+      } catch {
+        /* best effort during shutdown */
+      }
+    }
     this.sessions.clear();
-    this.credentials.clear();
   }
 
-  private attachLoginHandler(): void {
+  private entryFor(providerId: string): SessionEntry {
+    const existing = this.sessions.get(providerId);
+    if (existing) return existing;
+    const ses = session.fromPartition(partitionFor(providerId), { cache: false });
+    const entry: SessionEntry = { ses, chain: Promise.resolve(), credentials: null };
+    this.sessions.set(providerId, entry);
+    return entry;
+  }
+
+  /**
+   * Attaches Electron's app-level proxy-auth handler exactly once. It
+   * answers challenges from the pool entries' credentials matched by
+   * host:port; `assertNoCredentialConflict` guarantees at most one distinct
+   * credential pair exists per endpoint, so the answer is never ambiguous
+   * and credentials never cross between providers.
+   */
+  private ensureLoginHandler(): void {
     if (this.loginHandlerAttached) return;
     this.loginHandlerAttached = true;
-    app.on("login", (event, _webContents, _request, authInfo, callback) => {
+    app.on("login", (event, _webContents, _details, authInfo, callback) => {
       if (!authInfo.isProxy) return;
-      const creds = this.credentials.get(`${authInfo.host}:${authInfo.port}`);
-      if (creds && (creds.username !== undefined || creds.password !== undefined)) {
-        event.preventDefault();
-        callback(creds.username ?? "", creds.password ?? "");
+      for (const entry of this.sessions.values()) {
+        const creds = entry.credentials;
+        if (creds && creds.host === authInfo.host && creds.port === authInfo.port) {
+          event.preventDefault();
+          callback(creds.username ?? "", creds.password ?? "");
+          return;
+        }
       }
     });
+  }
+
+  /**
+   * Rejects a provider whose proxy endpoint is already claimed by another
+   * provider with different credentials. Electron's `login` event carries
+   * only the proxy host:port - with two different credential pairs for one
+   * endpoint there would be no correct answer, so we fail loudly instead.
+   */
+  private assertNoCredentialConflict(config: AiProviderConfig, target: ProxyTarget): void {
+    const mine = target.credentials;
+    if (!mine) return;
+    for (const [otherId, other] of this.sessions) {
+      if (otherId === config.id) continue;
+      const theirs = other.credentials;
+      if (!theirs) continue;
+      if (
+        theirs.host === mine.host &&
+        theirs.port === mine.port &&
+        (theirs.username !== mine.username || theirs.password !== mine.password)
+      ) {
+        throw new AiProviderError(
+          "config",
+          `Proxy ${target.redacted ?? ""} is already used by another provider with different credentials. ` +
+            "The desktop networking stack cannot tell their authentication challenges apart, so this configuration was rejected instead of risking mixed-up credentials. " +
+            "Use the same proxy credentials for both providers, or a different proxy endpoint for one of them."
+        );
+      }
+    }
+  }
+
+  private async applyTarget(entry: SessionEntry, config: AiProviderConfig, target: ProxyTarget): Promise<ProviderFetch> {
+    if (entry.appliedSignature === target.signature && entry.fetchFn) {
+      return entry.fetchFn;
+    }
+    // Config changed (or first use): nothing bound to the old signature may
+    // be handed out any more, and pooled connections to the old proxy must
+    // not be reused.
+    entry.fetchFn = undefined;
+    entry.credentials = target.credentials;
+    try {
+      await entry.ses.setProxy({ proxyRules: target.rules });
+    } catch (error) {
+      entry.appliedSignature = undefined;
+      const detail = scrub(error instanceof Error ? error.message : String(error), target.credentials?.password);
+      const where = target.redacted ? ` (${target.redacted})` : "";
+      throw new AiProviderError(
+        "config",
+        `Could not configure the proxy${where} for provider "${config.name}": ${detail}. No request was sent - check the proxy settings for this provider.`
+      );
+    }
+    entry.ses.closeAllConnections();
+    entry.appliedSignature = target.signature;
+
+    const ses = entry.ses;
+    const signature = target.signature;
+    const fetchFn: ProviderFetch = (url, init) => {
+      if (entry.appliedSignature !== signature) {
+        return Promise.reject(
+          new AiProviderError(
+            "config",
+            `Proxy settings for provider "${config.name}" changed while a request was starting; please retry the request.`
+          )
+        );
+      }
+      return ses.fetch(url, init);
+    };
+    entry.fetchFn = fetchFn;
+    return fetchFn;
   }
 }

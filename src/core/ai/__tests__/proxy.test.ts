@@ -1,13 +1,22 @@
 /**
- * SOCKS5 proxy support, verified against a real local SOCKS5 server.
+ * GENERIC injectable-transport proxy tests - NOT the Electron stack.
  *
  * A minimal RFC 1928 SOCKS5 server (no-auth and user/pass) relays TCP
  * connections to a local OpenAI-compatible SSE server; the client under test
- * runs through a SOCKS-aware fetch transport - the same injection point the
- * Electron session fetch uses in production. Covers: streaming + tool calls
- * through the proxy, connection tests, cancellation, authenticated proxies,
- * unavailable proxies (useful error, never a silent direct fallback) and
- * per-provider proxy isolation.
+ * runs through a hand-written Node.js SOCKS-aware fetch (`createSocksFetch`
+ * below) injected via the same `ProviderFetch` interface the Electron
+ * transport implements. These tests prove the shared client logic
+ * (streaming, tool calls, cancellation, error classification, no-fallback)
+ * behaves correctly when the transport really tunnels through a SOCKS5
+ * proxy - including with username/password auth, which this *test double*
+ * supports.
+ *
+ * They do NOT prove production Electron/Chromium SOCKS support:
+ * `session.setProxy()` + `session.fetch()` behaviour (including that
+ * Chromium SOCKS is unauthenticated) is verified by the real packaged-app
+ * smoke checks (`electron-socks5-*` in `electron/main.ts`, run in CI) and
+ * the pool logic itself is unit-tested with a mocked Electron session in
+ * `providerSessions.test.ts`.
  */
 import { createServer as createHttpServer, IncomingMessage, Server as HttpServer, ServerResponse } from "node:http";
 import { createServer as createNetServer, connect as netConnect, Socket, Server as NetServer } from "node:net";
@@ -23,7 +32,7 @@ vi.mock("electron", () => ({
   session: { fromPartition: () => ({ setProxy: async () => undefined, fetch: async () => new Response("mock") }) }
 }));
 import { streamChatCompletion, testProviderConnection, ProviderFetch } from "../AiProviderClient";
-import { AiProviderConfig, isRedactedProxyUrl, parseProxyUrl, redactProxyUrl } from "../types";
+import { AiProviderConfig, assertProxySupportedByPlatform, isRedactedProxyUrl, parseProxyUrl, redactProxyUrl } from "../types";
 import { buildProxyRules, proxyCredentialsOf } from "../../../../electron/ai/ProviderSessions";
 
 // ------------------------------------------------------------------ test utils
@@ -400,16 +409,35 @@ describe("proxy URL validation", () => {
     expect(() => parseProxyUrl("")).toThrow(/required/);
   });
 
+  it("rejects authenticated SOCKS for the desktop platform (Chromium SOCKS is unauthenticated)", () => {
+    expect(() => assertProxySupportedByPlatform("socks5://alice:s3cret@127.0.0.1:20170")).toThrow(
+      /SOCKS proxy authentication is not supported/
+    );
+    expect(() => assertProxySupportedByPlatform("socks4://alice@127.0.0.1:1080")).toThrow(/not supported/);
+    // The documented example (no auth) and credentialed HTTP proxies pass.
+    expect(() => assertProxySupportedByPlatform("socks5://127.0.0.1:20170")).not.toThrow();
+    expect(() => assertProxySupportedByPlatform("http://alice:s3cret@proxy.local:8080")).not.toThrow();
+    expect(() => assertProxySupportedByPlatform(undefined)).not.toThrow();
+  });
+
+  it("rejects redacted passwords reaching the network layer", () => {
+    expect(() => assertProxySupportedByPlatform("http://alice:***@proxy.local:8080")).toThrow(/redacted password/);
+  });
+
   it("builds Chromium proxy rules without credentials", () => {
     expect(buildProxyRules("socks5://127.0.0.1:20170")).toBe("socks5://127.0.0.1:20170");
     expect(buildProxyRules("http://user:pass@proxy.local:8080")).toBe("http://proxy.local:8080");
+    // Chromium SOCKS is unauthenticated: SOCKS credentials are unusable and
+    // reported as such (the pool rejects authenticated SOCKS outright).
     expect(proxyCredentialsOf({ id: "x", name: "x", baseUrl: "http://x", model: "m", proxyUrl: "socks5://u:p@h:9" }))
+      .toBeNull();
+    expect(proxyCredentialsOf({ id: "x", name: "x", baseUrl: "http://x", model: "m", proxyUrl: "http://u:p@h:9" }))
       .toEqual({ host: "h", port: 9, username: "u", password: "p" });
     expect(proxyCredentialsOf({ id: "x", name: "x", baseUrl: "http://x", model: "m" })).toBeNull();
   });
 });
 
-describe("SOCKS5 transport (real local proxy)", () => {
+describe("generic injectable SOCKS5 transport (Node test double, NOT Electron/Chromium)", () => {
   let socks: SocksServerHandle | null = null;
   let target: TargetHandle | null = null;
 
@@ -525,7 +553,7 @@ describe("SOCKS5 transport (real local proxy)", () => {
     expect(target.requests).toHaveLength(0);
   });
 
-  it("authenticated SOCKS5 proxies work with credentials from the URL", async () => {
+  it("authenticated SOCKS5 works through the generic test transport (production Electron rejects this - see platform validation)", async () => {
     socks = await startSocks5Server({ username: "alice", password: "s3cret" });
     target = await startTargetServer("text");
     const okUrl = `socks5://alice:s3cret@127.0.0.1:${socks.port}`;

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, Check, KeyRound, Loader2, Plug, Plus, ShieldCheck, Trash2, XCircle } from "lucide-react";
 import { ModalShell } from "./ModalShell";
 import { useAgentStore } from "../../state/agentStore";
-import { AiProviderInfo, parseProxyUrl, proxyModeOf, redactProxyUrl } from "../../core/ai/types";
+import { AiProviderInfo, assertProxySupportedByPlatform, parseProxyUrl, proxyModeOf, redactProxyUrl } from "../../core/ai/types";
 
 interface Props {
   open: boolean;
@@ -121,7 +121,12 @@ export function AiSettingsModal({ open, onClose }: Props) {
     if (!form.model.trim()) return "Model identifier is required.";
     if (form.proxyUrl.trim()) {
       try {
-        parseProxyUrl(form.proxyUrl.trim().replace(":***@", "@"));
+        // Strip a redacted saved password first (keep-credentials flow), then
+        // validate both the URL shape and desktop-platform support - e.g.
+        // authenticated SOCKS is rejected here instead of failing later.
+        const candidate = form.proxyUrl.trim().replace(":***@", "@");
+        parseProxyUrl(candidate);
+        assertProxySupportedByPlatform(candidate);
       } catch (error) {
         return error instanceof Error ? error.message : "Proxy URL is invalid.";
       }
@@ -366,7 +371,7 @@ export function AiSettingsModal({ open, onClose }: Props) {
               <span className="jf-form__hint">
                 {form.proxyUrl.trim()
                   ? `Mode: ${proxyModeOf(form.proxyUrl)} · ${redactProxyUrl(form.proxyUrl) ?? ""} — only this provider's requests use it. Leave empty for a direct connection.`
-                  : "Direct connection. Use a proxy URL like socks5://127.0.0.1:20170 or http://user:pass@host:8080 to route this provider through it."}{" "}
+                  : "Direct connection. Use a proxy URL like socks5://127.0.0.1:20170 or http://user:pass@host:8080 to route this provider through it. SOCKS proxies must be unauthenticated (no user:pass@) - the desktop networking stack cannot do SOCKS authentication; use an http:// proxy for credential-based proxies."}{" "}
                 Proxies apply in the desktop app; the web build cannot route through a proxy (the browser controls networking).
               </span>
             </div>

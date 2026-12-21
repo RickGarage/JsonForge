@@ -15,6 +15,7 @@ import {
   AiStreamEvent,
   AiToolCall,
   normalizeBaseUrl,
+  parseProxyUrl,
   redactProxyUrl
 } from "./types";
 
@@ -380,10 +381,35 @@ function normalizeToolCalls(calls: WireToolCall[]): AiToolCall[] {
 }
 
 /**
+ * Collects the net-error codes/messages from an error and its `cause` chain
+ * (Electron/Chromium session fetch failures surface codes such as
+ * ERR_PROXY_CONNECTION_FAILED either on the Error or nested under `cause`).
+ * Returns upper-cased text for pattern matching; contains no credentials.
+ */
+function errorDetailText(error: unknown): string {
+  const parts: string[] = [];
+  let current: unknown = error;
+  for (let depth = 0; depth < 5 && current != null; depth++) {
+    if (current instanceof Error) {
+      parts.push(current.name, current.message);
+      const withCode = current as Error & { code?: unknown; cause?: unknown };
+      if (typeof withCode.code === "string") parts.push(withCode.code);
+      current = withCode.cause;
+    } else {
+      parts.push(String(current));
+      break;
+    }
+  }
+  return parts.join(" ").toUpperCase();
+}
+
+/**
  * When a proxy is configured, a transport failure is reported as a proxy
  * problem (with the redacted proxy URL) - the request is never silently
  * retried directly, so the user learns their proxy is down instead of
- * getting a confusing timeout against a blocked endpoint.
+ * getting a confusing timeout against a blocked endpoint. The message is
+ * scrubbed of the configured proxy password just in case an underlying
+ * stack error echoed it, and API keys / auth headers are never included.
  */
 function proxyAwareError(
   config: AiProviderConfig,
@@ -396,7 +422,28 @@ function proxyAwareError(
   if (timeout.timedOut()) {
     return `The request timed out through the configured proxy ${proxy}. Check that the proxy is running and reachable.`;
   }
-  return `Could not reach the AI provider through the configured proxy ${proxy}: ${base}`;
+  const detail = errorDetailText(error);
+  let message: string;
+  if (/407|PROXY AUTHENTICATION|ERR_PROXY_AUTH|AUTHENTICATION FAILED/.test(detail)) {
+    message = `The configured proxy ${proxy} rejected the request (proxy authentication failed). Check the proxy credentials saved for this provider - for SOCKS proxies note that the desktop stack only supports unauthenticated SOCKS.`;
+  } else if (/ERR_PROXY_CONNECTION_FAILED|ERR_TUNNEL_CONNECTION_FAILED|ERR_SOCKS_CONNECTION_FAILED|ERR_PROXY|PROXY CONNECTION/.test(detail)) {
+    message = `Could not connect through the configured proxy ${proxy}. Check that the proxy is running and reachable at ${proxy}.`;
+  } else if (/ECONNREFUSED|CONNECTION REFUSED/.test(detail)) {
+    message = `Connection refused through the configured proxy ${proxy}. Is the proxy running at ${proxy}?`;
+  } else {
+    message = `Could not reach the AI provider through the configured proxy ${proxy}: ${base}`;
+  }
+  // Defence in depth: never let a credential ride along in an error string.
+  try {
+    const parsed = parseProxyUrl(config.proxyUrl ?? "");
+    if (parsed.password) message = message.split(parsed.password).join("***");
+    if (parsed.username && parsed.password) {
+      message = message.split(`${parsed.username}:${parsed.password}`).join("***");
+    }
+  } catch {
+    /* unparseable proxy URL - message already only contains the redacted form */
+  }
+  return message;
 }
 
 function classifyFetchError(error: unknown, timeout: { timedOut(): boolean; cancelled(): boolean }): string {

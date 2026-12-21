@@ -85,7 +85,10 @@ export class AiBridge {
           : base;
         if (!config) return { ok: false, message: "No provider configured." };
         try {
-          return await testProviderConnection(config, undefined, this.pool.getFetch(config));
+          // Awaited: if the proxy cannot be configured the probe fails here
+          // with that error and no request is ever issued directly.
+          const fetchFn = await this.pool.getFetch(config);
+          return await testProviderConnection(config, undefined, fetchFn);
         } catch (error) {
           return { ok: false, message: error instanceof Error ? error.message : String(error) };
         }
@@ -136,7 +139,11 @@ export class AiBridge {
         maxTokens: invocation.request.maxTokens
       };
 
-      for await (const event of streamChatCompletion(provider, request, controller.signal, this.pool.getFetch(provider))) {
+      // Awaited transport: proxy configuration failures surface as an error
+      // event before any traffic; streaming/tool-calling/cancellation then
+      // run over the already-configured session fetch.
+      const fetchFn = await this.pool.getFetch(provider);
+      for await (const event of streamChatCompletion(provider, request, controller.signal, fetchFn)) {
         emit(event);
         if (event.type === "error" || event.type === "done") break;
       }
