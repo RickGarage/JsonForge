@@ -22,6 +22,12 @@
  *   applied signature has moved on - it fails loudly instead of quietly
  *   using whatever the session happens to be configured with now.
  *
+ * Loopback: Chromium IMPLICITLY bypasses the proxy for loopback targets
+ * (127.0.0.0/8, ::1, localhost). For an explicitly configured provider
+ * proxy that is wrong - the user asked for ALL of that provider's traffic
+ * to go through the proxy (local AI endpoints included) - so the rules
+ * carry `<-loopback>` to remove the implicit bypass.
+ *
  * Credentials: proxy rules handed to Chromium never contain userinfo. For
  * HTTP/HTTPS proxies the credentials live in the main process only and are
  * answered by Electron's app-level `login` handler, matched by proxy
@@ -120,6 +126,13 @@ export function describeProxyConfig(config: AiProviderConfig): ProxyTarget {
     credentials: proxyCredentialsOf(config)
   };
 }
+
+/**
+ * Chromium removes its implicit loopback proxy bypass when this token is
+ * present in the bypass rules. Without it, requests to 127.0.0.1/localhost
+ * AI endpoints would silently skip an explicitly configured proxy.
+ */
+export const PROXY_BYPASS_RULES = "<-loopback>";
 
 function partitionFor(providerId: string): string {
   return `ai-provider-${providerId.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
@@ -257,7 +270,11 @@ export class ProviderSessionPool {
     entry.fetchFn = undefined;
     entry.credentials = target.credentials;
     try {
-      await entry.ses.setProxy({ proxyRules: target.rules });
+      await entry.ses.setProxy(
+        target.rules === "direct://"
+          ? { proxyRules: target.rules }
+          : { proxyRules: target.rules, proxyBypassRules: PROXY_BYPASS_RULES }
+      );
     } catch (error) {
       entry.appliedSignature = undefined;
       const detail = scrub(error instanceof Error ? error.message : String(error), target.credentials?.password);

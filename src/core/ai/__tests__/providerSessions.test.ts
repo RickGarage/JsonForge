@@ -142,7 +142,7 @@ describe("ProviderSessionPool async configuration", () => {
     fakeElectron.byPartition.set("ai-provider-p1", ses);
     const pool = new ProviderSessionPool();
     await pool.getFetch(cfg("p1", "socks5://127.0.0.1:20170"));
-    expect(ses.setProxyCalls).toEqual([{ proxyRules: "socks5://127.0.0.1:20170" }]);
+    expect(ses.setProxyCalls).toEqual([{ proxyRules: "socks5://127.0.0.1:20170", proxyBypassRules: "<-loopback>" }]);
     expect(ses.closeAllConnectionsCalls).toBe(1);
   });
 
@@ -236,8 +236,8 @@ describe("ProviderSessionPool serialisation and staleness", () => {
     const pool = new ProviderSessionPool();
     await pool.getFetch(cfg("a", "socks5://127.0.0.1:20001"));
     await pool.getFetch(cfg("b", "socks5://127.0.0.1:20002"));
-    expect(sesA.setProxyCalls).toEqual([{ proxyRules: "socks5://127.0.0.1:20001" }]);
-    expect(sesB.setProxyCalls).toEqual([{ proxyRules: "socks5://127.0.0.1:20002" }]);
+    expect(sesA.setProxyCalls).toEqual([{ proxyRules: "socks5://127.0.0.1:20001", proxyBypassRules: "<-loopback>" }]);
+    expect(sesB.setProxyCalls).toEqual([{ proxyRules: "socks5://127.0.0.1:20002", proxyBypassRules: "<-loopback>" }]);
     expect(sessionFor("a")).toBe(sesA);
     expect(sessionFor("b")).toBe(sesB);
   });
