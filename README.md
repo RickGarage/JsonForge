@@ -61,6 +61,20 @@ application via Electron, from a single codebase.
   Electron main process via the OS keychain (`safeStorage`), never sent to or
   read by the renderer; in the browser build keys live in `sessionStorage`
   only. The agent has no arbitrary JS, shell or filesystem tools.
+- **TokenRouter + AI reliability (0.5.0)** - a built-in TokenRouter preset
+  (`https://api.tokenrouter.com/v1`; paste any current model ID from
+  tokenrouter.com/models) with a per-model **Agent compatibility test**
+  (streaming, tool calling, multi-round tool use, usage, cancellation -
+  a plain connection test does not certify agent readiness). All provider
+  traffic flows through one central scheduler/retry layer: per-account
+  queues with priorities, adaptive (AIMD) or manual concurrency caps,
+  `Retry-After`/`X-RateLimit-*`-aware cooldowns, bounded safe retries with
+  backoff + jitter, and throttling-vs-billing error classification.
+  Automatic retries always reuse the **same provider, model, key and
+  proxy** - no provider fallback or model switching, ever. The chat's
+  **Health** panel shows observed-only provider status, queue/limits,
+  token usage (provider-confirmed vs estimated) and budgets; settings live
+  under **AI → AI Reliability** with conservative defaults.
 - **Native installer** on Windows (NSIS + portable), macOS (DMG), Linux
   (AppImage + deb). Desktop and Start Menu shortcuts.
 

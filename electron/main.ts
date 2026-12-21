@@ -10,6 +10,7 @@ import { AiBridge } from "./AiBridge";
 import { AiProviderStore } from "./ai/AiProviderStore";
 import { ProviderSessionPool } from "./ai/ProviderSessions";
 import { streamChatCompletion, testProviderConnection } from "../src/core/ai/AiProviderClient";
+import { ReliabilityRuntime } from "../src/core/ai/reliability/ReliabilityRuntime";
 import type { AiProviderConfig, AiStreamEvent } from "../src/core/ai/types";
 import { startHttpProxyTestServer, startProxyTargetServer, startSocks5TestServer } from "./smoke/proxyTestServers";
 
@@ -405,6 +406,54 @@ class SmokeRunner {
           add("electron-socks5-cancel", ok, `collected=${JSON.stringify(collected.join(""))}`);
         } catch (error) {
           add("electron-socks5-cancel", false, error instanceof Error ? error.message : String(error));
+        }
+
+        // 3b) TokenRouter-shaped reliability flow through the SOCKS5 proxy:
+        //     429 + Retry-After first, then SSE + usage chunk on the retry -
+        //     same session/proxy, same model, Bearer auth on every attempt.
+        try {
+          target.mode = "tokenrouter-throttle";
+          const cfg = cfgFor("smoke-tokenrouter", socks.proxyUrl);
+          cfg.model = "deepseek/deepseek-v4.1-flash-1214-free";
+          const fetchFn = await pool.getFetch(cfg);
+          const runtime = new ReliabilityRuntime();
+          const beforeReqs = target.requests.length;
+          const beforeConns = socks.connections;
+          const events: AiStreamEvent[] = [];
+          await withTimeout(
+            (async () => {
+              for await (const event of runtime.streamChatCompletion(
+                cfg,
+                { messages: [{ role: "user", content: "hi" }], tools: [] },
+                (c, r, sig) => streamChatCompletion(c, r, sig, fetchFn),
+                { context: { priority: 1 } }
+              )) {
+                events.push(event);
+              }
+            })(),
+            30_000,
+            "tokenrouter reliability"
+          );
+          runtime.dispose();
+          const text = events.filter(e => e.type === "text-delta").map(e => (e.type === "text-delta" ? e.delta : "")).join("");
+          const newReqs = target.requests.slice(beforeReqs);
+          const ok =
+            text.includes("ready") &&
+            events.some(e => e.type === "retry-status") &&
+            events.some(e => e.type === "usage") &&
+            events.some(e => e.type === "done") &&
+            newReqs.length === 2 &&
+            newReqs.every(r => r.hasAuth && r.authorization === "Bearer smoke-proxy-key") &&
+            socks.connections > beforeConns;
+          add(
+            "electron-tokenrouter-reliability",
+            ok,
+            `text=${JSON.stringify(text)} reqs=${newReqs.length} socksDelta=${socks.connections - beforeConns} events=${events.map(e => e.type).join(",")}`
+          );
+        } catch (error) {
+          add("electron-tokenrouter-reliability", false, error instanceof Error ? error.message : String(error));
+        } finally {
+          target.mode = "text";
         }
 
         // 4) Unavailable SOCKS5 proxy: clear error, ZERO direct requests.
