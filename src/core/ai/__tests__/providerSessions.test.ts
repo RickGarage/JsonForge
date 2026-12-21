@@ -21,6 +21,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 interface FakeSetProxyConfig {
   proxyRules?: string;
+  proxyBypassRules?: string;
 }
 
 class FakeSession {
