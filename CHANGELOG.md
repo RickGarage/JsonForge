@@ -99,7 +99,7 @@ free text - pick any current ID from tokenrouter.com/models.
 
 ### Tests
 
-269 tests (27 files), all deterministic/local - no live TokenRouter
+269 tests (28 files), all deterministic/local - no live TokenRouter
 account or paid key in CI: retry classification/backoff/deferral, header
 parsing, scheduler isolation/priorities/AIMD/cooldowns/cancellation, the
 reliable client (429 recovery, billing-vs-throttle, partial-stream and
