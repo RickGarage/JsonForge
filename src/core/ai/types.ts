@@ -53,6 +53,11 @@ export interface AiProviderConfig {
    * proxy, so the field is kept there for information only.
    */
   proxyUrl?: string;
+  /** Ask the provider for a final usage chunk on streaming requests (default true). */
+  requestStreamUsage?: boolean;
+  /** Optional user/catalog pricing (USD per 1M tokens) for cost estimates. */
+  inputPricePer1M?: number;
+  outputPricePer1M?: number;
   /**
    * API key. Only ever held in the renderer for the web build (session only);
    * in Electron the key stays in the main process and is stripped by the
@@ -68,6 +73,14 @@ export interface AiProviderConfig {
   chatPath?: string;
   /** Reserved for future provider protocols; only openai-compatible exists. */
   protocol?: "openai-compatible";
+  /**
+   * Verified per-model capability profile (filled by the Agent
+   * compatibility test). Absent = unknown; capabilities are never assumed
+   * from the provider preset alone because they vary per model/account.
+   */
+  capabilities?: import("./providers/TokenRouter").ModelCapabilityProfile;
+  /** Epoch ms of the last Agent compatibility test for this configuration. */
+  lastCompatibilityTestAt?: number;
 }
 
 /** Provider as the renderer sees it: never carries the API key in Electron. */
@@ -83,6 +96,13 @@ export interface AiProviderInfo extends Omit<AiProviderConfig, "apiKey"> {
   proxyUrl?: string;
   /** Derived proxy mode for the settings UI ("direct" when no proxyUrl). */
   proxyMode: ProxyMode;
+  /**
+   * Non-reversible fingerprint of (baseUrl + API key) used ONLY to group
+   * duplicated provider configurations that target the same account, so the
+   * rate-limit manager enforces one shared concurrency budget. Never the
+   * key itself; safe to display/log as an opaque group id.
+   */
+  credentialFingerprint?: string;
 }
 
 export interface AiProviderStoreState {
@@ -111,12 +131,43 @@ export interface AiChatRequest {
   maxTokens?: number;
 }
 
+/** Provider-confirmed token usage for one request (from a usage chunk). */
+export interface AiTokenUsage {
+  promptTokens?: number;
+  completionTokens?: number;
+  totalTokens?: number;
+}
+
 export type AiStreamEvent =
   | { type: "text-delta"; delta: string }
   | { type: "tool-calls"; calls: AiToolCall[] }
   | { type: "done"; finishReason: string | null }
-  | { type: "error"; message: string }
-  | { type: "status"; message: string };
+  | {
+      type: "error";
+      message: string;
+      /** HTTP status when the provider rejected the request. */
+      status?: number;
+      /** Machine category for UI/retry handling (set by the reliability layer). */
+      category?: ProviderErrorCategory;
+      /** Provider-supplied Retry-After (ms) when present. */
+      retryAfterMs?: number;
+      /** True when nothing was streamed/executed yet, so replaying is safe. */
+      safeToReplay?: boolean;
+    }
+  | { type: "status"; message: string }
+  /** Response metadata observed before streaming (status + rate-limit headers). */
+  | { type: "meta"; status: number; headers: Record<string, string> }
+  /** Provider-confirmed usage chunk (stream_options.include_usage). */
+  | { type: "usage"; usage: AiTokenUsage }
+  /** Reliability layer: an automatic retry is scheduled (same provider/model/proxy). */
+  | {
+      type: "retry-status";
+      attempt: number;
+      maxAttempts: number;
+      delayMs: number;
+      category: ProviderErrorCategory;
+      message: string;
+    };
 
 export interface AiConnectionTestResult {
   ok: boolean;
@@ -124,6 +175,138 @@ export interface AiConnectionTestResult {
   latencyMs?: number;
   /** Text returned by the model for the probe request, when any. */
   reply?: string;
+  /** HTTP status when the probe was rejected by the provider. */
+  status?: number;
+  /** Machine failure category (reliability layer). */
+  category?: ProviderErrorCategory;
+  /** Provider Retry-After when present. */
+  retryAfterMs?: number;
+  /** Response headers observed (rate-limit metadata), when available. */
+  headers?: Record<string, string>;
+}
+
+// ------------------------------------------------------------- reliability
+
+/**
+ * Request priorities for the central scheduler. Lower runs first.
+ * 1 = active agent task, 2 = tool-result continuation, 3 = user-initiated
+ * retry, 4 = background connection test, 5 = nonessential background work.
+ */
+export type RequestPriority = 1 | 2 | 3 | 4 | 5;
+
+export const REQUEST_PRIORITY = {
+  agentTask: 1,
+  toolContinuation: 2,
+  userRetry: 3,
+  connectionTest: 4,
+  background: 5
+} as const satisfies Record<string, RequestPriority>;
+
+/** Coarse provider-error categories driving retry/UI behaviour. */
+export type ProviderErrorCategory =
+  | "throttled" // 429 temporary rate limiting - respect cooldown, retry
+  | "billing" // 402 / budget / balance / credit exhaustion - stop + notify
+  | "auth" // 401 - credentials need fixing
+  | "permission" // 403 - authorization restrictions
+  | "not-found" // 404 - endpoint/model missing
+  | "invalid-request" // 400/422 - payload problem, do not blindly retry
+  | "server" // 408/425/5xx - bounded retry
+  | "network" // timeout/reset/DNS - bounded retry when safe
+  | "cancelled"
+  | "protocol"; // malformed/unexpected provider behaviour
+
+export interface ReliabilitySettings {
+  /** Request scheduling. */
+  concurrencyMode: "auto" | "manual";
+  /** Manual mode: fixed max concurrent requests per account. */
+  manualMaxConcurrent: number;
+  /** Auto mode ceiling (AIMD never exceeds this). */
+  autoMaxConcurrent: number;
+  /** Hard cap on total in-flight requests across all providers. */
+  globalMaxConcurrent: number;
+  /** How long a queued request may wait before it fails with a clear error. */
+  queueTimeoutMs: number;
+  /** Retry. */
+  autoRetryEnabled: boolean;
+  /** Total attempts including the original (default 3). */
+  maxAttempts: number;
+  /** Exponential backoff base + cap. */
+  retryBaseDelayMs: number;
+  retryMaxDelayMs: number;
+  /** Waits longer than this are deferred to a manual retry instead of auto-sleeping. */
+  deferAfterMs: number;
+  /** Context optimization. */
+  contextCompactionEnabled: boolean;
+  /** Estimated-token threshold above which older history is compacted. */
+  contextCompactAtTokens: number;
+  /** Estimated-token size at which the UI warns about context. */
+  contextWarningTokens: number;
+  /** Agent limits. */
+  maxTurns: number;
+  maxToolCallsPerTask: number;
+  /** Budgets (0 = unlimited). Estimated tokens are used unless provider-confirmed usage arrived. */
+  taskTokenBudget: number;
+  dailyTokenBudget: number;
+  /** Fraction (0..1) of a budget at which to warn once. */
+  budgetWarningRatio: number;
+}
+
+export const DEFAULT_RELIABILITY_SETTINGS: ReliabilitySettings = {
+  concurrencyMode: "auto",
+  manualMaxConcurrent: 2,
+  autoMaxConcurrent: 4,
+  globalMaxConcurrent: 8,
+  queueTimeoutMs: 120_000,
+  autoRetryEnabled: true,
+  maxAttempts: 3,
+  retryBaseDelayMs: 800,
+  retryMaxDelayMs: 30_000,
+  deferAfterMs: 60_000,
+  contextCompactionEnabled: true,
+  contextCompactAtTokens: 90_000,
+  contextWarningTokens: 60_000,
+  maxTurns: 24,
+  maxToolCallsPerTask: 200,
+  taskTokenBudget: 0,
+  dailyTokenBudget: 0,
+  budgetWarningRatio: 0.8
+};
+
+/** Merges a partial (possibly persisted/older) settings object over defaults. */
+export function resolveReliabilitySettings(partial?: Partial<ReliabilitySettings> | null): ReliabilitySettings {
+  const merged: ReliabilitySettings = { ...DEFAULT_RELIABILITY_SETTINGS };
+  if (!partial) return merged;
+  for (const key of Object.keys(DEFAULT_RELIABILITY_SETTINGS) as Array<keyof ReliabilitySettings>) {
+    const value = partial[key];
+    if (value === undefined || value === null) continue;
+    if (typeof value === "number" && (!Number.isFinite(value) || value < 0)) continue;
+    (merged as unknown as Record<string, unknown>)[key] = value;
+  }
+  merged.maxAttempts = Math.max(1, Math.min(6, Math.round(merged.maxAttempts)));
+  merged.manualMaxConcurrent = Math.max(1, Math.min(16, Math.round(merged.manualMaxConcurrent)));
+  merged.autoMaxConcurrent = Math.max(1, Math.min(16, Math.round(merged.autoMaxConcurrent)));
+  merged.globalMaxConcurrent = Math.max(1, Math.min(32, Math.round(merged.globalMaxConcurrent)));
+  merged.maxTurns = Math.max(1, Math.min(200, Math.round(merged.maxTurns)));
+  merged.budgetWarningRatio = Math.max(0.05, Math.min(1, merged.budgetWarningRatio));
+  if (merged.retryMaxDelayMs < merged.retryBaseDelayMs) merged.retryMaxDelayMs = merged.retryBaseDelayMs;
+  return merged;
+}
+
+/**
+ * Stable, non-reversible grouping fingerprint for a provider's
+ * (baseUrl, credential) pair. Used by the rate-limit manager so duplicated
+ * provider entries for the same account share one concurrency budget.
+ * FNV-1a - a grouping hint, not a security boundary; the secret itself is
+ * never stored in or derived from this.
+ */
+export function credentialFingerprint(baseUrl: string, secret: string | undefined): string {
+  const input = `${baseUrl.trim()} ${secret ?? ""}`;
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
 }
 
 export type AiErrorKind =

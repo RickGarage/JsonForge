@@ -260,13 +260,16 @@ describe("per-task undo/redo grouping", () => {
 
   it("hands the same runId to every tool call of one request and a new one to the next", async () => {
     const { agent, tools } = await setup([
+      // Distinct arguments per call: identical read-only calls within one
+      // task are now de-duplicated by the agent (0.5.0), which would hide
+      // the run ids this test asserts on.
       [
-        call("x1", "capture_ctx", {}),
-        call("x2", "capture_ctx", {}),
+        call("x1", "capture_ctx", { n: 1 }),
+        call("x2", "capture_ctx", { n: 2 }),
         done
       ],
       [
-        call("x3", "capture_ctx", {}),
+        call("x3", "capture_ctx", { n: 3 }),
         done
       ],
       [{ type: "text-delta", delta: "captured" }, done],
@@ -278,7 +281,7 @@ describe("per-task undo/redo grouping", () => {
     tools.register({
       name: "capture_ctx",
       description: "test tool that records the run id it was invoked with",
-      inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      inputSchema: { type: "object", properties: { n: { type: "number" } }, additionalProperties: false },
       mutating: false,
       handler: (_args, ctx) => {
         seen.push(ctx.runId);

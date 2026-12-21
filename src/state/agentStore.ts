@@ -92,7 +92,7 @@ function routeAgentEvent(event: AgentLifecycleEvent): void {
 }
 
 export const agentService = new AgentService({
-  transport: (providerId, request, signal) => aiBridge.chat(providerId, request, signal),
+  transport: (providerId, request, signal, context) => aiBridge.chat(providerId, request, signal, context),
   registry: toolRegistry,
   onEvent: routeAgentEvent,
   // One user request = one history transaction: every tool call it makes is
@@ -159,6 +159,13 @@ interface AgentUiState {
   clearConversation(): void;
   selectConversation(id: string): void;
   updateSettings(patch: Partial<AgentSettings>): void;
+  /** Syncs reliability-derived agent limits (turns, compaction, tool budget). */
+  applyReliabilitySettings(settings: {
+    maxTurns: number;
+    contextCompactionEnabled: boolean;
+    contextCompactAtTokens: number;
+    maxToolCallsPerTask: number;
+  }): void;
   approvalPolicy: import("../core/ai/AgentService").ApprovalPolicy;
   setApprovalPolicy(policy: import("../core/ai/AgentService").ApprovalPolicy): void;
 }
@@ -334,5 +341,13 @@ export const useAgentStore = create<AgentUiState>((set, get) => ({
   updateSettings: patch => {
     agentService.setSettings(patch);
     set({ snapshot: agentService.getSnapshot() });
+  },
+  applyReliabilitySettings: settings => {
+    agentService.setSettings({
+      maxIterations: settings.maxTurns,
+      contextCompactionEnabled: settings.contextCompactionEnabled,
+      contextCompactAtTokens: settings.contextCompactAtTokens,
+      maxToolCallsPerTask: settings.maxToolCallsPerTask
+    });
   }
 }));

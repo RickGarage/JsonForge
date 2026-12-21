@@ -158,8 +158,11 @@ describe("AiCredentialBridge (Electron IPC)", () => {
         // Events are pushed asynchronously after the invoke resolves.
         setTimeout(() => {
           for (const listener of listeners) {
-            listener({ runId, event: { type: "text-delta", delta: "Hello from main" } });
-            listener({ runId, event: { type: "done", finishReason: "stop" } });
+            listener({ runId, event: { type: "text-delta", delta: "Hello from main" }, ended: false });
+            listener({ runId, event: { type: "done", finishReason: "stop" }, ended: false });
+            // Real main process terminates every run with an explicit marker
+            // (intermediate errors from auto-retries must not close early).
+            listener({ runId, event: null, ended: true });
           }
         }, 1);
       },
