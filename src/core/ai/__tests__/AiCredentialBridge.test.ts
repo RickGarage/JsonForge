@@ -134,7 +134,7 @@ describe("AiCredentialBridge (web fallback)", () => {
 
 describe("AiCredentialBridge (Electron IPC)", () => {
   it("never receives API keys and streams events through the IPC channel", async () => {
-    const listeners = new Set<(payload: { runId: string; event: unknown }) => void>();
+    const listeners = new Set<(payload: { runId: string; event: unknown; ended?: boolean }) => void>();
     const sent: Array<{ channel: string; args: unknown[] }> = [];
     const api = {
       getState: async () => ({
@@ -167,7 +167,7 @@ describe("AiCredentialBridge (Electron IPC)", () => {
         }, 1);
       },
       cancel: async () => {},
-      onEvent: (handler: (payload: { runId: string; event: unknown }) => void) => {
+      onEvent: (handler: (payload: { runId: string; event: unknown; ended?: boolean }) => void) => {
         listeners.add(handler);
         return () => listeners.delete(handler);
       }

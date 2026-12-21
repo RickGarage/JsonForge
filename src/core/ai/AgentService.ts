@@ -568,8 +568,31 @@ export class AgentService {
               batch.push(toolCalls[cursor]);
               cursor += 1;
             }
-            const results = await Promise.all(batch.map(call => this.executeToolCall(call, runId, taskLabel, abort.signal)));
-            batch.forEach((call, i) => appendResult(call, results[i]));
+            // Partition identical read-only calls: the dedup cache only
+            // fills AFTER execution, so without this both copies would run.
+            const seenKeys = new Map<string, AiToolCall>();
+            const unique: AiToolCall[] = [];
+            const duplicates: AiToolCall[] = [];
+            for (const call of batch) {
+              const key = `${call.name}:${stableStringify(call.arguments)}`;
+              if (seenKeys.has(key) || this.readOnlyResultCache.has(key)) {
+                duplicates.push(call);
+              } else {
+                seenKeys.set(key, call);
+                unique.push(call);
+              }
+            }
+            const uniqueResults = await Promise.all(unique.map(call => this.executeToolCall(call, runId, taskLabel, abort.signal)));
+            const byId = new Map(unique.map((call, i) => [call.id, uniqueResults[i]]));
+            for (const call of duplicates) {
+              const key = `${call.name}:${stableStringify(call.arguments)}`;
+              const cached = this.readOnlyResultCache.get(key);
+              if (cached) byId.set(call.id, cached);
+            }
+            batch.forEach(call => {
+              const result = byId.get(call.id);
+              if (result) appendResult(call, result);
+            });
           } else {
             const call = toolCalls[cursor];
             cursor += 1;

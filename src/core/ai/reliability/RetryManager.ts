@@ -47,10 +47,14 @@ export function parseRetryAfterMs(value: string | undefined | null, now = Date.n
   if (!value) return undefined;
   const trimmed = value.trim();
   if (!trimmed) return undefined;
+  if (trimmed.startsWith("-")) return undefined;
   if (/^\d+(\.\d+)?$/.test(trimmed)) {
     const seconds = Number(trimmed);
     return Number.isFinite(seconds) && seconds >= 0 ? Math.round(seconds * 1000) : undefined;
   }
+  // HTTP-date branch: must look date-like (month name / GMT / dashes+time),
+  // otherwise odd numeric strings ("-5", "2026") would parse as years.
+  if (!/[A-Za-z]{3}/.test(trimmed) && !/\d{4}-\d{2}/.test(trimmed)) return undefined;
   const dateMs = Date.parse(trimmed);
   if (!Number.isNaN(dateMs)) return Math.max(0, dateMs - now);
   return undefined;

@@ -1,8 +1,17 @@
 import { useEffect, useMemo, useState } from "react";
-import { AlertTriangle, Check, KeyRound, Loader2, Plug, Plus, ShieldCheck, Trash2, XCircle } from "lucide-react";
+import { AlertTriangle, Check, FlaskConical, Gauge, KeyRound, Loader2, Plug, Plus, ShieldCheck, Trash2, XCircle } from "lucide-react";
 import { ModalShell } from "./ModalShell";
 import { useAgentStore } from "../../state/agentStore";
 import { AiProviderInfo, assertProxySupportedByPlatform, parseProxyUrl, proxyModeOf, redactProxyUrl } from "../../core/ai/types";
+import {
+  TOKENROUTER_BASE_URL,
+  TOKENROUTER_MODEL_CATALOG,
+  TOKENROUTER_MODELS_URL,
+  isTokenRouterConfig,
+  tokenRouterModelInfo
+} from "../../core/ai/providers/TokenRouter";
+import { useReliabilityStore } from "../../state/reliabilityStore";
+import type { ReliabilitySettings } from "../../core/ai/types";
 
 interface Props {
   open: boolean;
@@ -21,10 +30,22 @@ interface FormState {
   timeoutMs: string;
   chatPath: string;
   headers: string;
+  inputPricePer1M: string;
+  outputPricePer1M: string;
+  requestStreamUsage: boolean;
 }
 
-const PRESETS: Array<{ label: string; name: string; baseUrl: string; model: string }> = [
+const PRESETS: Array<{ label: string; name: string; baseUrl: string; model: string; streamUsage?: boolean }> = [
   { label: "OpenAI", name: "OpenAI", baseUrl: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+  {
+    label: "TokenRouter",
+    name: "TokenRouter",
+    baseUrl: TOKENROUTER_BASE_URL,
+    // Example ID from the official catalog - replace with any current model
+    // ID from tokenrouter.com/models (free text in the model field).
+    model: TOKENROUTER_MODEL_CATALOG[0]?.id ?? "",
+    streamUsage: true
+  },
   { label: "OpenRouter", name: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1", model: "openai/gpt-4o-mini" },
   { label: "Ollama (local)", name: "Ollama", baseUrl: "http://localhost:11434/v1", model: "llama3.1" },
   { label: "LM Studio (local)", name: "LM Studio", baseUrl: "http://localhost:1234/v1", model: "local-model" }
@@ -41,7 +62,10 @@ function blankForm(): FormState {
     maxTokens: "",
     timeoutMs: "",
     chatPath: "",
-    headers: ""
+    headers: "",
+    inputPricePer1M: "",
+    outputPricePer1M: "",
+    requestStreamUsage: true
   };
 }
 
@@ -59,7 +83,10 @@ function formFromProvider(provider: AiProviderInfo): FormState {
     maxTokens: provider.maxTokens !== undefined ? String(provider.maxTokens) : "",
     timeoutMs: provider.timeoutMs !== undefined ? String(provider.timeoutMs) : "",
     chatPath: provider.chatPath ?? "",
-    headers: provider.extraHeaders ? JSON.stringify(provider.extraHeaders) : ""
+    headers: provider.extraHeaders ? JSON.stringify(provider.extraHeaders) : "",
+    inputPricePer1M: provider.inputPricePer1M !== undefined ? String(provider.inputPricePer1M) : "",
+    outputPricePer1M: provider.outputPricePer1M !== undefined ? String(provider.outputPricePer1M) : "",
+    requestStreamUsage: provider.requestStreamUsage ?? true
   };
 }
 
@@ -84,6 +111,10 @@ export function AiSettingsModal({ open, onClose }: Props) {
   const clearProviderMessage = useAgentStore(s => s.clearProviderMessage);
   const approvalPolicy = useAgentStore(s => s.approvalPolicy);
   const setApprovalPolicy = useAgentStore(s => s.setApprovalPolicy);
+  const reliabilityInit = useReliabilityStore(s => s.init);
+  const compatTestingProviderId = useReliabilityStore(s => s.compatTestingProviderId);
+  const compatReport = useReliabilityStore(s => s.compatReport);
+  const runCompatibilityTest = useReliabilityStore(s => s.runCompatibilityTest);
 
   const [form, setForm] = useState<FormState>(blankForm());
   const [formError, setFormError] = useState<string | null>(null);
@@ -92,9 +123,10 @@ export function AiSettingsModal({ open, onClose }: Props) {
   useEffect(() => {
     if (!open) return;
     void init();
+    void reliabilityInit();
     clearConnectionResult();
     clearProviderMessage();
-  }, [open, init, clearConnectionResult, clearProviderMessage]);
+  }, [open, init, reliabilityInit, clearConnectionResult, clearProviderMessage]);
 
   const editingExisting = useMemo(
     () => (form.id ? providers.find(provider => provider.id === form.id) ?? null : null),
@@ -166,7 +198,14 @@ export function AiSettingsModal({ open, onClose }: Props) {
     maxTokens: form.maxTokens.trim() ? Number(form.maxTokens) : undefined,
     timeoutMs: form.timeoutMs.trim() ? Number(form.timeoutMs) : undefined,
     chatPath: form.chatPath.trim() || undefined,
-    extraHeaders: form.headers.trim() ? (JSON.parse(form.headers) as Record<string, string>) : undefined
+    extraHeaders: form.headers.trim() ? (JSON.parse(form.headers) as Record<string, string>) : undefined,
+    inputPricePer1M: form.inputPricePer1M.trim() ? Number(form.inputPricePer1M) : undefined,
+    outputPricePer1M: form.outputPricePer1M.trim() ? Number(form.outputPricePer1M) : undefined,
+    requestStreamUsage: form.requestStreamUsage,
+    // Compatibility results belong to the saved configuration; a plain
+    // settings save must not erase them.
+    capabilities: editingExisting?.capabilities,
+    lastCompatibilityTestAt: editingExisting?.lastCompatibilityTestAt
   });
 
   const handleSave = async () => {
@@ -217,8 +256,16 @@ export function AiSettingsModal({ open, onClose }: Props) {
   };
 
   const applyPreset = (preset: (typeof PRESETS)[number]) => {
-    patch({ name: preset.name, baseUrl: preset.baseUrl, model: preset.model });
+    patch({
+      name: preset.name,
+      baseUrl: preset.baseUrl,
+      model: preset.model,
+      ...(preset.streamUsage !== undefined ? { requestStreamUsage: preset.streamUsage } : {})
+    });
   };
+
+  const formIsTokenRouter = isTokenRouterConfig({ baseUrl: form.baseUrl });
+  const tokenRouterInfo = formIsTokenRouter && form.model.trim() ? tokenRouterModelInfo(form.model) : null;
 
   const keyPlaceholder = editingExisting?.hasApiKey
     ? "•••••••• (saved - leave empty to keep)"
@@ -257,6 +304,10 @@ export function AiSettingsModal({ open, onClose }: Props) {
                     <span className="jf-pill">no key</span>
                   )}
                   {provider.proxyUrl && <span className="jf-pill jf-pill--proxy">proxy: {provider.proxyMode}</span>}
+                  {provider.capabilities?.agentCompatible && <span className="jf-pill jf-pill--on">agent ✓</span>}
+                  {provider.capabilities && provider.capabilities.agentCompatible === false && provider.capabilities.testedAt && (
+                    <span className="jf-pill jf-pill--warn">agent not verified</span>
+                  )}
                 </span>
               </button>
             ))}
@@ -293,9 +344,34 @@ export function AiSettingsModal({ open, onClose }: Props) {
                 id="ai-model"
                 className="jf-input"
                 value={form.model}
-                placeholder="gpt-4o-mini"
+                placeholder={formIsTokenRouter ? "upstream/model-id (free text)" : "gpt-4o-mini"}
+                list={formIsTokenRouter ? "jf-tokenrouter-models" : undefined}
                 onChange={e => patch({ model: e.target.value })}
               />
+              {formIsTokenRouter && (
+                <>
+                  <datalist id="jf-tokenrouter-models">
+                    {TOKENROUTER_MODEL_CATALOG.map(model => (
+                      <option key={model.id} value={model.id}>
+                        {model.name}
+                      </option>
+                    ))}
+                  </datalist>
+                  <span className="jf-form__hint">
+                    TokenRouter model IDs look like <code>upstream/model</code>
+                    {tokenRouterInfo ? (
+                      <>
+                        {" "}· this one routes via <code>{tokenRouterInfo.upstream || "?"}</code>
+                      </>
+                    ) : null}
+                    . Browse the live catalog at{" "}
+                    <a href={TOKENROUTER_MODELS_URL} target="_blank" rel="noreferrer">
+                      tokenrouter.com/models
+                    </a>{" "}
+                    and paste any current ID - availability and pricing change there, not here.
+                  </span>
+                </>
+              )}
             </div>
             <div className="jf-form__row jf-form__row--wide">
               <label htmlFor="ai-url">API base URL (OpenAI-compatible)</label>
@@ -416,6 +492,38 @@ export function AiSettingsModal({ open, onClose }: Props) {
                 onChange={e => patch({ chatPath: e.target.value })}
               />
             </div>
+            <div className="jf-form__row">
+              <label htmlFor="ai-input-price">Input price $/1M tokens (optional)</label>
+              <input
+                id="ai-input-price"
+                className="jf-input"
+                value={form.inputPricePer1M}
+                placeholder="e.g. 0.15"
+                onChange={e => patch({ inputPricePer1M: e.target.value })}
+              />
+              <span className="jf-form__hint">Only used for cost estimates from provider-confirmed usage. Leave empty when unknown - JsonForge never invents pricing.</span>
+            </div>
+            <div className="jf-form__row">
+              <label htmlFor="ai-output-price">Output price $/1M tokens (optional)</label>
+              <input
+                id="ai-output-price"
+                className="jf-input"
+                value={form.outputPricePer1M}
+                placeholder="e.g. 0.60"
+                onChange={e => patch({ outputPricePer1M: e.target.value })}
+              />
+            </div>
+            <div className="jf-form__row jf-form__row--wide">
+              <label className="jf-aisettings__check">
+                <input
+                  type="checkbox"
+                  checked={form.requestStreamUsage}
+                  onChange={e => patch({ requestStreamUsage: e.target.checked })}
+                />{" "}
+                Request provider-reported usage on streamed replies (stream_options.include_usage)
+              </label>
+              <span className="jf-form__hint">When the provider supports it, token counts are confirmed by the provider; otherwise JsonForge estimates locally and labels them as estimates.</span>
+            </div>
             <div className="jf-form__row jf-form__row--wide">
               <label htmlFor="ai-headers">Extra headers (optional JSON)</label>
               <textarea
@@ -469,6 +577,67 @@ export function AiSettingsModal({ open, onClose }: Props) {
 
           <div className="jf-aisettings__safety">
             <div className="jf-aisettings__safety-head">
+              <FlaskConical size={13} strokeWidth={2} /> Agent compatibility (per model)
+            </div>
+            {form.id ? (
+              <>
+                <div className="jf-form__hint">
+                  “Test connection” only proves the endpoint answers once. This test verifies what the agent actually
+                  needs from the <strong>saved</strong> configuration - streaming, tool calling and multi-round tool
+                  continuation - and records the result on this provider. Capabilities vary per model, so re-run it
+                  after changing the model.
+                </div>
+                {editingExisting?.capabilities?.testedAt && (
+                  <div className="jf-aisettings__capchips">
+                    <span className="jf-aisettings__capchips-title">
+                      Last tested {new Date(editingExisting.capabilities.testedAt).toLocaleString()}:
+                    </span>
+                    <CapabilityChip label="streaming" value={editingExisting.capabilities.streaming} />
+                    <CapabilityChip label="tool calling" value={editingExisting.capabilities.toolCalling} />
+                    <CapabilityChip label="multi-round" value={editingExisting.capabilities.multiRoundTools} />
+                    <CapabilityChip label="usage" value={editingExisting.capabilities.usageReporting} />
+                    <CapabilityChip label="agent-ready" value={editingExisting.capabilities.agentCompatible} />
+                  </div>
+                )}
+                <div>
+                  <button
+                    type="button"
+                    className="jf-btn"
+                    disabled={compatTestingProviderId !== null}
+                    onClick={() => void runCompatibilityTest(form.id!)}
+                  >
+                    {compatTestingProviderId === form.id ? (
+                      <Loader2 size={13} strokeWidth={2} className="jf-agent__spin" />
+                    ) : (
+                      <FlaskConical size={13} strokeWidth={2} />
+                    )}{" "}
+                    {compatTestingProviderId === form.id ? "Testing…" : "Run Agent compatibility test"}
+                  </button>
+                </div>
+                {compatReport && compatReport.providerId === form.id && (
+                  <div className={"jf-aisettings__compat jf-aisettings__compat--" + compatReport.verdict}>
+                    <div className="jf-aisettings__compat-summary">{compatReport.summary}</div>
+                    <ul className="jf-aisettings__compat-probes">
+                      {compatReport.probes.map(probe => (
+                        <li key={probe.id}>
+                          <span className={"jf-aisettings__probe jf-aisettings__probe--" + probe.status}>
+                            {probe.status === "pass" ? "✓" : probe.status === "fail" ? "✗" : probe.status === "inconclusive" ? "?" : "–"}
+                          </span>{" "}
+                          <strong>{probe.label}</strong> — {probe.detail}
+                          {probe.latencyMs !== undefined ? ` (${probe.latencyMs} ms)` : ""}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="jf-form__hint">Save the provider first, then run the compatibility test against the saved configuration.</div>
+            )}
+          </div>
+
+          <div className="jf-aisettings__safety">
+            <div className="jf-aisettings__safety-head">
               <ShieldCheck size={13} strokeWidth={2} /> Agent safety
             </div>
             <div className="jf-form__row">
@@ -492,6 +661,8 @@ export function AiSettingsModal({ open, onClose }: Props) {
               </span>
             </div>
           </div>
+
+          <ReliabilitySettingsSection />
 
           <div className="jf-aisettings__actions">
             {form.id && (
@@ -537,5 +708,209 @@ export function AiSettingsModal({ open, onClose }: Props) {
         </div>
       </div>
     </ModalShell>
+  );
+}
+
+
+function CapabilityChip({ label, value }: { label: string; value?: boolean }) {
+  const text = value === true ? "yes" : value === false ? "no" : "unknown";
+  const cls = value === true ? "jf-pill jf-pill--on" : value === false ? "jf-pill jf-pill--off" : "jf-pill";
+  return (
+    <span className={cls} title={`${label}: ${text}`}>
+      {label}: {text}
+    </span>
+  );
+}
+
+/** Numeric field that commits on blur/Enter (settings persist immediately). */
+function NumField(props: {
+  id: string;
+  label: string;
+  value: number;
+  onCommit(value: number): void;
+  hint?: string;
+  min?: number;
+}) {
+  const [text, setText] = useState(String(props.value));
+  useEffect(() => {
+    setText(String(props.value));
+  }, [props.value]);
+  const commit = () => {
+    const parsed = Number(text);
+    if (Number.isFinite(parsed)) props.onCommit(parsed);
+    else setText(String(props.value));
+  };
+  return (
+    <div className="jf-form__row">
+      <label htmlFor={props.id}>{props.label}</label>
+      <input
+        id={props.id}
+        className="jf-input"
+        value={text}
+        inputMode="numeric"
+        onChange={e => setText(e.target.value)}
+        onBlur={commit}
+        onKeyDown={e => {
+          if (e.key === "Enter") commit();
+        }}
+      />
+      {props.hint && <span className="jf-form__hint">{props.hint}</span>}
+    </div>
+  );
+}
+
+function CheckRow(props: {
+  id: string;
+  label: string;
+  checked: boolean;
+  onChange(checked: boolean): void;
+  hint?: string;
+}) {
+  return (
+    <div className="jf-form__row jf-form__row--wide">
+      <label className="jf-aisettings__check" htmlFor={props.id}>
+        <input id={props.id} type="checkbox" checked={props.checked} onChange={e => props.onChange(e.target.checked)} /> {props.label}
+      </label>
+      {props.hint && <span className="jf-form__hint">{props.hint}</span>}
+    </div>
+  );
+}
+
+/**
+ * AI Reliability settings (0.5.0): central scheduling, retry policy,
+ * context management and token budgets. Conservative defaults; every
+ * request - chat, tool rounds, tests - goes through this one layer.
+ * Retries always reuse the same provider/model/credentials/proxy.
+ */
+function ReliabilitySettingsSection() {
+  const settings = useReliabilityStore(s => s.settings);
+  const setSettings = useReliabilityStore(s => s.setSettings);
+  const save = (patch: Partial<ReliabilitySettings>) => void setSettings(patch);
+
+  return (
+    <div className="jf-aisettings__safety jf-aisettings__reliability">
+      <div className="jf-aisettings__safety-head">
+        <Gauge size={13} strokeWidth={2} /> AI Reliability
+      </div>
+      <div className="jf-form__hint">
+        One scheduler and one retry policy serve every provider, conversation and agent task. Automatic retries reuse
+        the exact same provider, model, API key and proxy - JsonForge never falls back to another provider or switches
+        models to dodge a rate limit.
+      </div>
+
+      <div className="jf-aisettings__reliability-sub">Scheduling</div>
+      <div className="jf-form jf-form--grid">
+        <div className="jf-form__row">
+          <label htmlFor="rel-mode">Concurrency</label>
+          <select
+            id="rel-mode"
+            className="jf-input"
+            value={settings.concurrencyMode}
+            onChange={e => save({ concurrencyMode: e.target.value as ReliabilitySettings["concurrencyMode"] })}
+          >
+            <option value="auto">Auto (adaptive - recommended)</option>
+            <option value="manual">Manual (fixed limit)</option>
+          </select>
+          <span className="jf-form__hint">
+            Auto starts conservatively and adapts from observed successes and throttling. Manual pins a fixed maximum.
+          </span>
+        </div>
+        <NumField
+          id="rel-manual-max"
+          label="Manual max concurrent / provider account"
+          value={settings.manualMaxConcurrent}
+          onCommit={v => save({ manualMaxConcurrent: Math.round(v) })}
+        />
+        <NumField
+          id="rel-auto-max"
+          label="Auto ceiling / provider account"
+          value={settings.autoMaxConcurrent}
+          onCommit={v => save({ autoMaxConcurrent: Math.round(v) })}
+          hint="Adaptive concurrency never exceeds this."
+        />
+        <NumField
+          id="rel-global-max"
+          label="Global max concurrent (all providers)"
+          value={settings.globalMaxConcurrent}
+          onCommit={v => save({ globalMaxConcurrent: Math.round(v) })}
+        />
+        <NumField
+          id="rel-queue-timeout"
+          label="Queue wait limit (ms)"
+          value={settings.queueTimeoutMs}
+          onCommit={v => save({ queueTimeoutMs: Math.round(v) })}
+          hint="A queued request waits at most this long, then fails with a clear message."
+        />
+      </div>
+
+      <div className="jf-aisettings__reliability-sub">Automatic retry</div>
+      <div className="jf-form jf-form--grid">
+        <CheckRow
+          id="rel-retry-enabled"
+          label="Retry temporary failures automatically"
+          checked={settings.autoRetryEnabled}
+          onChange={v => save({ autoRetryEnabled: v })}
+          hint="Only safe failures retry (throttling, server/network errors before anything streamed). Billing, auth and malformed-request errors never auto-retry."
+        />
+        <NumField id="rel-max-attempts" label="Max attempts (incl. first)" value={settings.maxAttempts} onCommit={v => save({ maxAttempts: Math.round(v) })} />
+        <NumField id="rel-base-delay" label="First retry delay (ms)" value={settings.retryBaseDelayMs} onCommit={v => save({ retryBaseDelayMs: Math.round(v) })} />
+        <NumField id="rel-max-delay" label="Max retry delay (ms)" value={settings.retryMaxDelayMs} onCommit={v => save({ retryMaxDelayMs: Math.round(v) })} />
+        <NumField
+          id="rel-defer"
+          label="Defer waits longer than (ms)"
+          value={settings.deferAfterMs}
+          onCommit={v => save({ deferAfterMs: Math.round(v) })}
+          hint="Provider-requested waits beyond this are not slept through; you get a manual Retry with the expected time."
+        />
+      </div>
+
+      <div className="jf-aisettings__reliability-sub">Context & agent limits</div>
+      <div className="jf-form jf-form--grid">
+        <CheckRow
+          id="rel-compact"
+          label="Compact long conversations automatically"
+          checked={settings.contextCompactionEnabled}
+          onChange={v => save({ contextCompactionEnabled: v })}
+          hint="Older history is folded into a digest note past the threshold; instructions and recent work are preserved."
+        />
+        <NumField
+          id="rel-compact-at"
+          label="Compact at ~tokens"
+          value={settings.contextCompactAtTokens}
+          onCommit={v => save({ contextCompactAtTokens: Math.round(v) })}
+        />
+        <NumField
+          id="rel-ctx-warn"
+          label="Context warning at ~tokens"
+          value={settings.contextWarningTokens}
+          onCommit={v => save({ contextWarningTokens: Math.round(v) })}
+        />
+        <NumField id="rel-max-turns" label="Max agent turns per task" value={settings.maxTurns} onCommit={v => save({ maxTurns: Math.round(v) })} />
+        <NumField
+          id="rel-max-tools"
+          label="Max tool calls per task"
+          value={settings.maxToolCallsPerTask}
+          onCommit={v => save({ maxToolCallsPerTask: Math.round(v) })}
+        />
+      </div>
+
+      <div className="jf-aisettings__reliability-sub">Token budgets (0 = unlimited)</div>
+      <div className="jf-form jf-form--grid">
+        <NumField
+          id="rel-task-budget"
+          label="Per-task token budget"
+          value={settings.taskTokenBudget}
+          onCommit={v => save({ taskTokenBudget: Math.round(v) })}
+          hint="Counts provider-confirmed usage where available, otherwise labelled estimates."
+        />
+        <NumField id="rel-daily-budget" label="Daily token budget" value={settings.dailyTokenBudget} onCommit={v => save({ dailyTokenBudget: Math.round(v) })} />
+        <NumField
+          id="rel-budget-warn"
+          label="Budget warning at (% of budget)"
+          value={Math.round(settings.budgetWarningRatio * 100)}
+          onCommit={v => save({ budgetWarningRatio: v / 100 })}
+        />
+      </div>
+    </div>
   );
 }

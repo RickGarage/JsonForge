@@ -205,6 +205,7 @@ export class RateLimitManager {
       account.queue.push(waiter);
       account.queue.sort((a, b) => a.priority - b.priority || a.seq - b.seq);
       this.pumpAll();
+      if (Date.now() < account.cooldownUntil) this.schedulePump(account);
     });
   }
 
@@ -354,6 +355,12 @@ export class RateLimitManager {
     account.pumpTimer = setTimeout(() => {
       account.pumpTimer = undefined;
       this.pumpAll();
+      // Timer may fire a hair early (clock granularity): if the account is
+      // still cooling down and work is queued, re-arm instead of stranding
+      // the waiter until its queue timeout.
+      if (account.queue.length > 0 && Date.now() < account.cooldownUntil) {
+        this.schedulePump(account);
+      }
     }, Math.min(delay, 60_000));
   }
 

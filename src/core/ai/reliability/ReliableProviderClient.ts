@@ -336,7 +336,8 @@ export class ReliableProviderClient {
       const effectiveRetryAfter = isThrottle ? headerRetryAfter : retryAfterMs;
 
       if (isThrottle) {
-        manager.noteThrottle(accountKey, effectiveRetryAfter);
+        // The lease release below applies the throttle accounting/cooldown
+        // centrally - do not also call noteThrottle here (double-counting).
         this.opts.onEvent?.({
           kind: "throttled",
           providerId: config.id,
@@ -384,7 +385,8 @@ export class ReliableProviderClient {
         status,
         category: info.category,
         retryAfterMs: effectiveRetryAfter,
-        safeToReplay
+        safeToReplay,
+        attempt
       };
 
       if (!canAutoRetry) return;
