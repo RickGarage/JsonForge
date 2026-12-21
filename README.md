@@ -11,7 +11,7 @@
 ![CI](https://github.com/RickGarage/JsonForge/actions/workflows/ci.yml/badge.svg)
 ![Release](https://github.com/RickGarage/JsonForge/actions/workflows/release.yml/badge.svg)
 ![License](https://img.shields.io/github/license/RickGarage/JsonForge)
-![Node](https://img.shields.io/badge/node-%3E%3D20-339933)
+![Node](https://img.shields.io/badge/node-%3E%3D22-339933)
 
 </div>
 

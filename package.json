@@ -7,6 +7,9 @@
     "email": "jsonforge@users.noreply.github.com"
   },
   "license": "MIT",
+  "engines": {
+    "node": ">=22.22.2"
+  },
   "main": "dist-electron/main.js",
   "type": "module",
   "scripts": {
