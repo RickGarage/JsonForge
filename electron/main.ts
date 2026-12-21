@@ -472,6 +472,10 @@ class SmokeRunner {
             "direct provider"
           );
           const directOk = direct.ok && socksSecond.connections === secondBefore;
+          // Drop pooled tunnels so the proxied request must open a NEW
+          // connection to the proxy (a reused keep-alive tunnel would not
+          // increment the proxy's connection counter).
+          pool.invalidate("smoke-proxy-a");
           const proxied = await withTimeout(
             testProviderConnection(cfgFor("smoke-proxy-a", socksSecond.proxyUrl), undefined, await pool.getFetch(cfgFor("smoke-proxy-a", socksSecond.proxyUrl))),
             30_000,

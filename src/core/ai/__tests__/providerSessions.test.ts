@@ -162,6 +162,14 @@ describe("ProviderSessionPool async configuration", () => {
     expect(ses.fetchCalls).toHaveLength(0);
   });
 
+  it("embeds HTTP proxy credentials (URL-encoded) in the rules; SOCKS rules never carry userinfo", async () => {
+    const sesHttp = new FakeSession("ai-provider-p1");
+    fakeElectron.byPartition.set("ai-provider-p1", sesHttp);
+    const pool = new ProviderSessionPool();
+    await pool.getFetch(cfg("p1", "http://alice:p%40ss@proxy.local:8080"));
+    expect(sesHttp.setProxyCalls).toEqual([{ proxyRules: "http://alice:p%40ss@proxy.local:8080", proxyBypassRules: "<-loopback>" }]);
+  });
+
   it("explicit direct mode configures direct:// (and only then)", async () => {
     const ses = new FakeSession("ai-provider-p1");
     fakeElectron.byPartition.set("ai-provider-p1", ses);

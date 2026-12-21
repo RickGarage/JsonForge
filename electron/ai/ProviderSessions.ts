@@ -28,15 +28,18 @@
  * to go through the proxy (local AI endpoints included) - so the rules
  * carry `<-loopback>` to remove the implicit bypass.
  *
- * Credentials: proxy rules handed to Chromium never contain userinfo. For
- * HTTP/HTTPS proxies the credentials live in the main process only and are
- * answered by Electron's app-level `login` handler, matched by proxy
- * host:port against the pool's per-provider entries. Electron fires
- * `login` on `app` only (Session has no such event), so isolation is
- * enforced differently: if two providers point at the same proxy endpoint
- * with DIFFERENT credentials, the later configuration is rejected with a
- * clear error instead of letting Chromium mix the challenges up (no
- * credential ever crosses between providers). Chromium's SOCKS4/SOCKS5
+ * Credentials: for HTTP/HTTPS proxies the (main-process-only) credentials
+ * are embedded in the proxy rules handed to Chromium AND answered through
+ * Electron's app-level `login` handler, matched by proxy host:port against
+ * the pool's per-provider entries. (Electron fires `login` on `app` only -
+ * Session has no such event - and in practice it does not service
+ * main-process `session.fetch()` auth challenges, which is why the rules
+ * carry the credentials; the login handler remains as a second path for
+ * browser-originated requests and as a fallback.) Isolation: if two
+ * providers point at the same proxy endpoint with DIFFERENT credentials,
+ * the later configuration is rejected with a clear error instead of
+ * letting Chromium mix the challenges up - no credential ever crosses
+ * between providers. Chromium's SOCKS4/SOCKS5
  * stack is unauthenticated - authenticated SOCKS URLs are rejected up
  * front (see `assertProxySupportedByPlatform`) rather than silently
  * downgraded. Nothing credential-bearing is logged.
@@ -57,7 +60,7 @@ interface ProxyCredentials {
 interface ProxyTarget {
   /** Full normalised URL incl. credentials ("" = explicit direct). */
   signature: string;
-  /** Chromium proxy rules (never contain userinfo). */
+  /** Chromium proxy rules (userinfo only for HTTP/HTTPS auth, main-process only). */
   rules: string;
   /** Redacted URL for error messages. */
   redacted?: string;
@@ -119,11 +122,17 @@ export function describeProxyConfig(config: AiProviderConfig): ProxyTarget {
   }
   assertProxySupportedByPlatform(raw);
   const parsed: ParsedProxyUrl = parseProxyUrl(raw);
+  const credentials = proxyCredentialsOf(config);
+  const bare = `${parsed.mode}://${parsed.host}:${parsed.port}`;
+  const rules =
+    credentials && (parsed.mode === "http" || parsed.mode === "https")
+      ? `${parsed.mode}://${encodeURIComponent(credentials.username ?? "")}:${encodeURIComponent(credentials.password ?? "")}@${parsed.host}:${parsed.port}`
+      : bare;
   return {
     signature: rebuildProxyUrl(parsed),
-    rules: `${parsed.mode}://${parsed.host}:${parsed.port}`,
+    rules,
     redacted: redactProxyUrl(raw),
-    credentials: proxyCredentialsOf(config)
+    credentials
   };
 }
 
