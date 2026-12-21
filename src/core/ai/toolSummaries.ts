@@ -96,6 +96,56 @@ export function summarizeToolResult(name: string, args: Args, result: ToolResult
       return `${str(data, "filename")} · ${Math.round((num(data, "bytes") ?? 0) / 1024)} KB`;
     case "build_addon":
       return `${str(data, "filename")} · ${((data["files"] as unknown[] | undefined) ?? []).length} files`;
+    case "get_app_capabilities":
+      return "Capabilities loaded";
+    case "list_project_templates":
+      return `${((data["templates"] as unknown[] | undefined) ?? []).length} templates`;
+    case "list_recent_projects":
+      return `${((data["projects"] as unknown[] | undefined) ?? []).length} recent projects`;
+    case "open_recent_project":
+      return `Opened "${str(data, "name")}"`;
+    case "save_project":
+      return `Saved "${str(data, "name")}"`;
+    case "close_project":
+      return data["closed"] ? `Closed "${str(data, "name")}"` : "Nothing open";
+    case "list_presets":
+      return `${((data["presets"] as unknown[] | undefined) ?? []).length} presets`;
+    case "apply_preset":
+      return `Applied ${str(data, "presetLabel")} → ${str(data, "name")}`;
+    case "get_element_bindings":
+      return `${((data["bindings"] as unknown[] | undefined) ?? []).length} bindings`;
+    case "set_element_bindings":
+      return `${((data["bindings"] as unknown[] | undefined) ?? []).length} bindings set`;
+    case "clear_element_bindings":
+      return `Cleared ${num(data, "cleared") ?? 0} bindings`;
+    case "assign_texture":
+      return "Texture assigned";
+    case "import_texture":
+      return data["cancelled"] ? "Import cancelled" : `Imported ${str(data, "name")}`;
+    case "remove_texture":
+      return `Removed ${str(data, "name")}`;
+    case "get_canvas_view":
+      return `zoom ${num(data, "zoom") ?? 1}×`;
+    case "set_canvas_view":
+      return `zoom ${num(data, "zoom") ?? 1}× · grid ${data["showGrid"] ? "on" : "off"}`;
+    case "align_elements":
+      return `Aligned ${num(data, "aligned") ?? 0} (${str(data, "mode")})`;
+    case "validate_project": {
+      const issues = (data["issues"] as unknown[] | undefined) ?? [];
+      return data["valid"] ? `Valid · ${num(data, "elementCount") ?? 0} elements` : `${issues.length} issue${issues.length === 1 ? "" : "s"}`;
+    }
+    case "export_project_to_file":
+      return data["saved"] ? `Saved ${str(data, "filename")}` : "Save cancelled";
+    case "import_json_ui":
+      return data["imported"] ? `Imported ${str(data, "name")}` : "Import cancelled";
+    case "import_jfproject":
+      return data["imported"] ? `Opened ${str(data, "name")}` : "Import cancelled";
+    case "list_worlds":
+      return `${((data["worlds"] as unknown[] | undefined) ?? []).length} worlds`;
+    case "install_addon_to_world":
+      return `Installed into "${str(data, "world")}"`;
+    case "notify_user":
+      return data["delivered"] ? "Notification shown" : "Notification suppressed";
     default:
       return undefined;
   }

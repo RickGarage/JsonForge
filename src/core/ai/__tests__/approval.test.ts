@@ -76,7 +76,15 @@ describe("destructive operation approval", () => {
       .list()
       .filter(tool => tool.destructive)
       .map(tool => tool.name);
-    expect(destructive).toEqual(["delete_element"]);
+    expect(destructive).toEqual([
+      "delete_element",
+      "open_recent_project",
+      "close_project",
+      "remove_texture",
+      "import_json_ui",
+      "import_jfproject",
+      "install_addon_to_world"
+    ]);
     for (const tool of tools.list()) {
       if (tool.destructive) expect(tool.mutating).toBe(true);
     }

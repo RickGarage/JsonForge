@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, dialog, Menu, shell } from "electron";
+import { app, BrowserWindow, ipcMain, dialog, Menu, shell, Notification } from "electron";
 import { fileURLToPath } from "node:url";
 import { dirname, extname, join } from "node:path";
 import { readFile, writeFile, mkdir, readdir, stat, rm, access } from "node:fs/promises";
@@ -599,6 +599,41 @@ class DiscordBridge {
   }
 }
 
+/**
+ * Native desktop notifications (Linux libnotify via the system daemon -
+ * including Linux Mint XFCE's xfce4-notifyd - Windows banners, macOS
+ * notifications). Clicking one focuses the app and tells the renderer which
+ * notification id was activated.
+ */
+class NotificationBridge {
+  public constructor(private readonly window: () => BrowserWindow | null) {}
+
+  public register(): void {
+    ipcMain.handle("notify:show", (_event, payload: { id: string; title: string; body?: string }) => {
+      try {
+        if (!payload?.title || !Notification.isSupported()) return;
+        const notification = new Notification({
+          title: payload.title,
+          body: payload.body ?? "",
+          silent: false
+        });
+        notification.on("click", () => {
+          const win = this.window();
+          if (win) {
+            if (win.isMinimized()) win.restore();
+            win.show();
+            win.focus();
+            win.webContents.send("notify:clicked", { id: payload.id });
+          }
+        });
+        notification.show();
+      } catch {
+        /* native delivery unavailable - the in-app center still works */
+      }
+    });
+  }
+}
+
 class JsonForgeApp {
   private readonly pending = new PendingOpenQueue();
   private readonly windowManager = new WindowManager(this.pending);
@@ -610,6 +645,7 @@ class JsonForgeApp {
   private readonly discordBridge = new DiscordBridge(this.discordRpc);
   private readonly aiStore = new AiProviderStore();
   private readonly aiBridge = new AiBridge(this.aiStore);
+  private readonly notificationBridge = new NotificationBridge(() => this.windowManager.get());
   private readonly updater = new AutoUpdaterManager();
 
   public bootstrap(): void {
@@ -668,6 +704,7 @@ class JsonForgeApp {
       this.dialogBridge.register(() => this.windowManager.get());
       this.discordBridge.register();
       this.aiBridge.register();
+      this.notificationBridge.register();
       ipcMain.handle("file:consumeOpenRequest", () => this.pending.consume());
 
       const window = this.windowManager.create();

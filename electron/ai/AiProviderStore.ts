@@ -12,6 +12,12 @@
 import { app, safeStorage } from "electron";
 import { mkdir, readFile, writeFile, rename } from "node:fs/promises";
 import { join } from "node:path";
+import {
+  isRedactedProxyUrl,
+  parseProxyUrl,
+  proxyModeOf,
+  redactProxyUrl
+} from "../../src/core/ai/types";
 
 export type SafeStorageBackend = ReturnType<typeof safeStorage.getSelectedStorageBackend>;
 
@@ -23,6 +29,8 @@ export interface AiProviderConfig {
   baseUrl: string;
   model: string;
   apiKey?: string;
+  /** Per-provider proxy URL (may carry userinfo; never sent to the renderer). */
+  proxyUrl?: string;
   temperature?: number;
   maxTokens?: number;
   timeoutMs?: number;
@@ -34,6 +42,9 @@ export interface AiProviderConfig {
 export interface AiProviderInfo extends Omit<AiProviderConfig, "apiKey"> {
   hasApiKey: boolean;
   secure: boolean;
+  /** Proxy URL with the password redacted, for display in the renderer. */
+  proxyUrl?: string;
+  proxyMode: "direct" | "system" | "http" | "https" | "socks5" | "socks4";
 }
 
 export interface AiProviderStoreState {
@@ -57,8 +68,17 @@ interface StoredKey {
   value: string;
 }
 
-interface StoredProvider extends Omit<AiProviderConfig, "apiKey"> {
+interface StoredProxy {
+  /** Normalised proxy URL without credentials (scheme://host:port). */
+  url: string;
+  username?: string;
+  /** Proxy password, encrypted exactly like the API key. */
+  passwordKey?: StoredKey;
+}
+
+interface StoredProvider extends Omit<AiProviderConfig, "apiKey" | "proxyUrl"> {
   key?: StoredKey;
+  proxy?: StoredProxy;
 }
 
 interface StoreFile {
@@ -73,6 +93,8 @@ export class AiProviderStore {
   private loaded = false;
   /** Session-only keys when the OS keychain is unavailable. */
   private readonly sessionKeys = new Map<string, string>();
+  /** Session-only proxy passwords when the OS keychain is unavailable. */
+  private readonly sessionProxyPasswords = new Map<string, string>();
 
   private filePath(): string {
     return join(app.getPath("userData"), "ai-providers.json");
@@ -154,7 +176,13 @@ export class AiProviderStore {
         if (!provider || typeof provider.id !== "string") continue;
         // A key written as "session" should not have been persisted; drop it.
         const safe = provider.key?.storage === "safeStorage" ? provider.key : undefined;
-        this.providers.set(provider.id, { ...provider, key: safe });
+        const proxy =
+          provider.proxy && provider.proxy.passwordKey?.storage === "safeStorage"
+            ? provider.proxy
+            : provider.proxy
+              ? { ...provider.proxy, passwordKey: undefined }
+              : undefined;
+        this.providers.set(provider.id, { ...provider, key: safe, proxy });
       }
     } catch (error) {
       const code = (error as NodeJS.ErrnoException)?.code;
@@ -197,11 +225,34 @@ export class AiProviderStore {
     return undefined;
   }
 
+  /** Reassembles the full proxy URL (with decrypted password) for main-process use. */
+  private fullProxyUrl(provider: StoredProvider): string | undefined {
+    if (!provider.proxy) return undefined;
+    let password: string | undefined;
+    const sessionPassword = this.sessionProxyPasswords.get(provider.id);
+    if (sessionPassword !== undefined) {
+      password = sessionPassword;
+    } else if (provider.proxy.passwordKey?.storage === "safeStorage" && this.secureAvailable()) {
+      try {
+        password = safeStorage.decryptString(Buffer.from(provider.proxy.passwordKey.value, "base64"));
+      } catch {
+        password = undefined;
+      }
+    }
+    const url = new URL(provider.proxy.url);
+    if (provider.proxy.username) url.username = provider.proxy.username;
+    if (password) url.password = password;
+    return url.toString().replace(/\/+$/, "");
+  }
+
   public info(provider: StoredProvider): AiProviderInfo {
-    const { key: _key, ...rest } = provider;
+    const { key: _key, proxy: _proxy, ...rest } = provider;
     const apiKey = this.decryptKey(provider);
+    const proxyUrl = redactProxyUrl(this.fullProxyUrl(provider));
     return {
       ...rest,
+      proxyUrl,
+      proxyMode: proxyModeOf(proxyUrl),
       hasApiKey: Boolean(apiKey && apiKey.length > 0),
       secure: this.secureAvailable() && !this.sessionKeys.has(provider.id)
     };
@@ -227,13 +278,14 @@ export class AiProviderStore {
     const stored = this.providers.get(id);
     if (!stored) return undefined;
     const apiKey = this.decryptKey(stored);
-    return { ...stored, apiKey };
+    const { key: _key, proxy: _proxy, ...rest } = stored;
+    return { ...rest, apiKey, proxyUrl: this.fullProxyUrl(stored) };
   }
 
   public async save(input: AiProviderInput): Promise<AiProviderInfo> {
     const id = input.id && this.providers.has(input.id) ? input.id : input.id ?? `provider-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     const existing = this.providers.get(id);
-    const { apiKey: incomingKey, ...rest } = input;
+    const { apiKey: incomingKey, proxyUrl: incomingProxy, ...rest } = input;
 
     const provider: StoredProvider = {
       ...existing,
@@ -244,6 +296,43 @@ export class AiProviderStore {
       model: (input.model ?? "").trim(),
       protocol: "openai-compatible"
     };
+
+    // Proxy: undefined = keep stored proxy; "" = direct (clear); a redacted
+    // URL (password shown as ***) keeps the stored password; anything else is
+    // parsed fresh and its password encrypted exactly like the API key.
+    if (incomingProxy !== undefined) {
+      const raw = (incomingProxy ?? "").trim();
+      if (!raw) {
+        provider.proxy = undefined;
+        this.sessionProxyPasswords.delete(id);
+      } else if (isRedactedProxyUrl(raw)) {
+        const parsed = parseProxyUrl(raw.replace(":***@", "@"));
+        provider.proxy = {
+          url: parsed.url,
+          username: parsed.username,
+          passwordKey: existing?.proxy?.passwordKey
+        };
+        const kept = this.sessionProxyPasswords.get(id);
+        if (kept !== undefined) this.sessionProxyPasswords.set(id, kept);
+      } else {
+        const parsed = parseProxyUrl(raw);
+        let passwordKey: StoredKey | undefined;
+        if (parsed.password) {
+          if (this.secureAvailable()) {
+            passwordKey = {
+              storage: "safeStorage",
+              value: safeStorage.encryptString(parsed.password).toString("base64")
+            };
+            this.sessionProxyPasswords.delete(id);
+          } else {
+            this.sessionProxyPasswords.set(id, parsed.password);
+          }
+        } else {
+          this.sessionProxyPasswords.delete(id);
+        }
+        provider.proxy = { url: parsed.url, username: parsed.username, passwordKey };
+      }
+    }
 
     // undefined apiKey means "leave the stored key alone"; "" clears it.
     if (incomingKey !== undefined && incomingKey !== null) {
@@ -271,6 +360,7 @@ export class AiProviderStore {
   public async remove(id: string): Promise<void> {
     this.providers.delete(id);
     this.sessionKeys.delete(id);
+    this.sessionProxyPasswords.delete(id);
     if (this.activeId === id) this.activeId = this.providers.keys().next().value ?? null;
     await this.persist();
   }
@@ -292,6 +382,7 @@ export class AiProviderStore {
   public reset(): void {
     this.providers.clear();
     this.sessionKeys.clear();
+    this.sessionProxyPasswords.clear();
     this.activeId = null;
     this.loaded = false;
   }

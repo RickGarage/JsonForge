@@ -8,6 +8,7 @@
  */
 import { ipcMain, WebContents } from "electron";
 import { AiProviderStore } from "./ai/AiProviderStore";
+import { ProviderSessionPool } from "./ai/ProviderSessions";
 import { streamChatCompletion, testProviderConnection } from "../src/core/ai/AiProviderClient";
 import type {
   AiChatRequest,
@@ -24,6 +25,7 @@ interface ChatInvocation {
 
 export class AiBridge {
   private readonly store: AiProviderStore;
+  private readonly pool = new ProviderSessionPool();
   private readonly runs = new Map<string, AbortController>();
 
   public constructor(store: AiProviderStore) {
@@ -38,12 +40,15 @@ export class AiBridge {
 
     ipcMain.handle("ai:saveProvider", async (_event, input) => {
       await this.store.load();
-      return await this.store.save(input);
+      const info = await this.store.save(input);
+      this.pool.invalidate(info.id);
+      return info;
     });
 
     ipcMain.handle("ai:removeProvider", async (_event, id: string) => {
       await this.store.load();
       await this.store.remove(id);
+      this.pool.invalidate(id);
     });
 
     ipcMain.handle("ai:setActive", async (_event, id: string | null) => {
@@ -74,12 +79,13 @@ export class AiBridge {
               maxTokens: typed.maxTokens,
               timeoutMs: typed.timeoutMs,
               extraHeaders: typed.extraHeaders ?? base?.extraHeaders,
-              chatPath: typed.chatPath ?? base?.chatPath
+              chatPath: typed.chatPath ?? base?.chatPath,
+              proxyUrl: typed.proxyUrl ?? base?.proxyUrl
             }
           : base;
         if (!config) return { ok: false, message: "No provider configured." };
         try {
-          return await testProviderConnection(config);
+          return await testProviderConnection(config, undefined, this.pool.getFetch(config));
         } catch (error) {
           return { ok: false, message: error instanceof Error ? error.message : String(error) };
         }
@@ -130,7 +136,7 @@ export class AiBridge {
         maxTokens: invocation.request.maxTokens
       };
 
-      for await (const event of streamChatCompletion(provider, request, controller.signal)) {
+      for await (const event of streamChatCompletion(provider, request, controller.signal, this.pool.getFetch(provider))) {
         emit(event);
         if (event.type === "error" || event.type === "done") break;
       }
@@ -144,5 +150,6 @@ export class AiBridge {
   public dispose(): void {
     for (const controller of this.runs.values()) controller.abort();
     this.runs.clear();
+    this.pool.dispose();
   }
 }

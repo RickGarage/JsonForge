@@ -18,6 +18,9 @@ import { FileService } from "./core/services/FileService";
 import { AutoSaveService } from "./core/services/AutoSaveService";
 import { AddonExportService } from "./core/services/AddonExportService";
 import { WorldInstallService } from "./core/services/WorldInstallService";
+import { NotificationService } from "./core/notifications/NotificationService";
+import { useUiStore } from "./state/uiStore";
+import { useNotificationStore } from "./state/notificationStore";
 import { useAgentStore, agentService, aiBridge, projectController, toolRegistry } from "./state/agentStore";
 import { useProjectStore } from "./state/projectStore";
 
@@ -36,7 +39,8 @@ async function bootstrap(): Promise<void> {
     new FileService(),
     new AutoSaveService(),
     new AddonExportService(),
-    new WorldInstallService()
+    new WorldInstallService(),
+    new NotificationService()
   ]);
 
   ReactDOM.createRoot(document.getElementById("root")!).render(
@@ -58,6 +62,8 @@ async function bootstrap(): Promise<void> {
       aiBridge,
       projectController,
       toolRegistry,
+      useUiStore,
+      useNotificationStore,
       HistoryService,
       ProjectService
     };

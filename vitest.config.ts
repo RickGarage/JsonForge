@@ -14,8 +14,12 @@ export default defineConfig({
   },
   test: {
     environment: "node",
-    include: ["src/**/*.test.ts", "electron/**/*.test.ts"],
-    environmentMatchGlobs: [["src/state/**", "jsdom"]],
+    include: ["src/**/*.test.ts", "src/**/*.test.tsx", "electron/**/*.test.ts"],
+    environmentMatchGlobs: [
+      ["**/src/state/**", "jsdom"],
+      ["**/src/ui/**", "jsdom"],
+      ["**/src/core/notifications/**", "jsdom"]
+    ],
     globals: false,
     restoreMocks: true
   }

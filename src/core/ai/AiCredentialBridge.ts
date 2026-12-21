@@ -14,7 +14,12 @@ import {
   AiProviderError,
   AiProviderInfo,
   AiProviderStoreState,
-  AiStreamEvent
+  AiStreamEvent,
+  isRedactedProxyUrl,
+  parseProxyUrl,
+  proxyModeOf,
+  rebuildProxyUrl,
+  redactProxyUrl
 } from "./types";
 
 export type AiProviderInput = Omit<AiProviderConfig, "id"> & { id?: string };
@@ -99,7 +104,11 @@ class WebProviderStore {
 
   private persist(): void {
     const payload: WebPersisted = {
-      providers: [...this.providers.values()].map(({ apiKey: _apiKey, ...rest }) => rest),
+      // Neither API keys nor proxy passwords are persisted in the web build.
+      providers: [...this.providers.values()].map(({ apiKey: _apiKey, proxyUrl, ...rest }) => ({
+        ...rest,
+        proxyUrl: redactProxyUrl(proxyUrl)
+      })),
       activeId: this.activeId
     };
     try {
@@ -125,6 +134,8 @@ class WebProviderStore {
     return [...this.providers.values()].map(provider => ({
       ...provider,
       apiKey: undefined,
+      proxyUrl: redactProxyUrl(provider.proxyUrl),
+      proxyMode: proxyModeOf(provider.proxyUrl),
       hasApiKey: Boolean(provider.apiKey && provider.apiKey.length > 0),
       secure: false
     }));
@@ -140,12 +151,29 @@ class WebProviderStore {
     // An empty apiKey field means "keep the current key" - the renderer never
     // receives it back, so the settings form cannot echo it.
     const apiKey = input.apiKey === undefined || input.apiKey === null ? existing?.apiKey : input.apiKey || undefined;
+    let proxyUrl = existing?.proxyUrl;
+    if (input.proxyUrl !== undefined) {
+      const raw = (input.proxyUrl ?? "").trim();
+      if (!raw) {
+        proxyUrl = undefined;
+      } else {
+        // Validates the URL. A redacted password (`***`) means "keep the
+        // password we already have"; a fresh URL replaces credentials.
+        const parsed = parseProxyUrl(raw.replace(":***@", "@"));
+        const keptPassword =
+          isRedactedProxyUrl(raw) && existing?.proxyUrl
+            ? parseProxyUrl(existing.proxyUrl).password
+            : parsed.password;
+        proxyUrl = rebuildProxyUrl({ ...parsed, password: keptPassword });
+      }
+    }
     const next: AiProviderConfig = {
       id,
       name: input.name.trim() || "AI Provider",
       baseUrl: input.baseUrl.trim(),
       model: input.model.trim(),
       apiKey,
+      proxyUrl,
       temperature: input.temperature,
       maxTokens: input.maxTokens,
       timeoutMs: input.timeoutMs,

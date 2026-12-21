@@ -14,7 +14,8 @@ import {
   AiProviderError,
   AiStreamEvent,
   AiToolCall,
-  normalizeBaseUrl
+  normalizeBaseUrl,
+  redactProxyUrl
 } from "./types";
 
 const DEFAULT_TIMEOUT_MS = 90_000;
@@ -187,11 +188,22 @@ function toProviderError(status: number, detail: string): AiProviderError {
   return new AiProviderError("protocol", `Request rejected (HTTP ${status}).${suffix}`, { status });
 }
 
+/**
+ * Transport used to reach the provider. The Electron main process injects
+ * the `fetch` of an isolated per-provider session (configured with that
+ * provider's proxy); the web build and tests use the global fetch. Injecting
+ * it keeps this client free of Electron imports.
+ */
+export type ProviderFetch = (url: string, init?: RequestInit) => Promise<Response>;
+
+const defaultFetch: ProviderFetch = (url, init) => fetch(url, init);
+
 /** Runs a streaming chat completion, yielding text deltas, tool calls and a final event. */
 export async function* streamChatCompletion(
   config: AiProviderConfig,
   request: AiChatRequest,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  fetchFn: ProviderFetch = defaultFetch
 ): AsyncGenerator<AiStreamEvent> {
   if (!config.model?.trim()) {
     yield { type: "error", message: "No model configured for this AI provider." };
@@ -208,7 +220,7 @@ export async function* streamChatCompletion(
   const timeout = linkedController(signal, config.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   let response: Response;
   try {
-    response = await fetch(url, {
+    response = await fetchFn(url, {
       method: "POST",
       headers: headersFor(config),
       body: JSON.stringify(buildChatRequestBody(config, request, true)),
@@ -216,7 +228,7 @@ export async function* streamChatCompletion(
     });
   } catch (error) {
     timeout.dispose();
-    yield { type: "error", message: classifyFetchError(error, timeout) };
+    yield { type: "error", message: proxyAwareError(config, error, timeout) };
     return;
   }
 
@@ -329,7 +341,7 @@ export async function* streamChatCompletion(
     if (error instanceof AiProviderError) {
       yield { type: "error", message: error.message };
     } else {
-      yield { type: "error", message: classifyFetchError(error, timeout) };
+      yield { type: "error", message: proxyAwareError(config, error, timeout) };
     }
   } finally {
     timeout.dispose();
@@ -367,6 +379,26 @@ function normalizeToolCalls(calls: WireToolCall[]): AiToolCall[] {
   });
 }
 
+/**
+ * When a proxy is configured, a transport failure is reported as a proxy
+ * problem (with the redacted proxy URL) - the request is never silently
+ * retried directly, so the user learns their proxy is down instead of
+ * getting a confusing timeout against a blocked endpoint.
+ */
+function proxyAwareError(
+  config: AiProviderConfig,
+  error: unknown,
+  timeout: { timedOut(): boolean; cancelled(): boolean }
+): string {
+  const base = classifyFetchError(error, timeout);
+  const proxy = redactProxyUrl(config.proxyUrl);
+  if (!proxy || timeout.cancelled()) return base;
+  if (timeout.timedOut()) {
+    return `The request timed out through the configured proxy ${proxy}. Check that the proxy is running and reachable.`;
+  }
+  return `Could not reach the AI provider through the configured proxy ${proxy}: ${base}`;
+}
+
 function classifyFetchError(error: unknown, timeout: { timedOut(): boolean; cancelled(): boolean }): string {
   if (timeout.cancelled()) return "Request cancelled.";
   if (timeout.timedOut()) return "The AI provider did not respond in time (request timed out).";
@@ -388,7 +420,8 @@ function describeUnknown(error: unknown): string {
  */
 export async function testProviderConnection(
   config: AiProviderConfig,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  fetchFn: ProviderFetch = defaultFetch
 ): Promise<AiConnectionTestResult> {
   const started = Date.now();
   for await (const event of streamChatCompletion(
@@ -399,7 +432,8 @@ export async function testProviderConnection(
       maxTokens: 24,
       temperature: 0
     },
-    signal
+    signal,
+    fetchFn
   )) {
     if (event.type === "error") return { ok: false, message: event.message };
     if (event.type === "text-delta") {

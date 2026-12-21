@@ -107,9 +107,33 @@ const DEFAULT_SETTINGS: AgentSettings = {
 /** Absolute ceiling for one run, regardless of iterations. */
 const RUN_TIME_LIMIT_MS = 6 * 60 * 1000;
 
+/**
+ * Lifecycle events of one agent task, reported to the host app (used for
+ * notifications). "started" fires when the first tool call runs, "completed"
+ * when the model gives its final answer after tool work, "failed" on
+ * provider/timeout/iteration errors, "approval-requested" when a tool call
+ * pauses for confirmation and "milestone" after a notable tool (exports).
+ */
+export type AgentLifecycleEvent =
+  | { type: "started"; runId: string; sessionId: string; label: string }
+  | { type: "completed"; runId: string; sessionId: string; label: string; toolCount: number }
+  | { type: "failed"; runId: string; sessionId: string; label: string; message: string }
+  | { type: "approval-requested"; runId: string; sessionId: string; name: string; destructive: boolean }
+  | { type: "milestone"; runId: string; sessionId: string; name: string; summary?: string };
+
+/** Tools whose success is worth a milestone notification. */
+const MILESTONE_TOOLS = new Set([
+  "export_project_to_file",
+  "save_project",
+  "install_addon_to_world",
+  "build_addon_to_file"
+]);
+
 export interface AgentServiceDeps {
   transport: AgentTransport;
   registry: ToolRegistry;
+  /** Host notifications for task lifecycle events (optional). */
+  onEvent?(event: AgentLifecycleEvent): void;
   /** Called before the first tool call of a task and after the task ends. */
   onTaskStart?(runId: string, label: string): void;
   onTaskEnd?(runId: string): void;
@@ -329,10 +353,12 @@ export class AgentService {
     const providerId = this.providerId!;
     const taskLabel = taskLabelFor(userText);
     let taskStarted = false;
+    let toolCount = 0;
     const ensureTaskStarted = (): void => {
       if (taskStarted) return;
       taskStarted = true;
       this.deps.onTaskStart?.(runId, taskLabel);
+      this.deps.onEvent?.({ type: "started", runId, sessionId: session.id, label: taskLabel });
     };
 
     try {
@@ -340,6 +366,9 @@ export class AgentService {
         if (abort.signal.aborted) break;
         if (Date.now() - startedAt > RUN_TIME_LIMIT_MS) {
           this.error = "The agent stopped because the task exceeded the time limit. Use Retry or split the request into smaller steps.";
+          if (taskStarted) {
+            this.deps.onEvent?.({ type: "failed", runId, sessionId: session.id, label: taskLabel, message: this.error });
+          }
           break;
         }
         this.iteration = step;
@@ -412,6 +441,7 @@ export class AgentService {
         }
 
         if (failed) {
+          this.deps.onEvent?.({ type: "failed", runId, sessionId: session.id, label: taskLabel, message: failed });
           this.error = failed;
           // A message that carries nothing is not worth keeping in history.
           const messages = this.sessions.get(session.id)!.messages;
@@ -422,6 +452,9 @@ export class AgentService {
 
         if (toolCalls.length === 0) {
           // Final answer.
+          if (taskStarted) {
+            this.deps.onEvent?.({ type: "completed", runId, sessionId: session.id, label: taskLabel, toolCount });
+          }
           this.status = "idle";
           this.statusLine = null;
           this.emit();
@@ -433,6 +466,16 @@ export class AgentService {
         for (const call of toolCalls) {
           if (abort.signal.aborted) break;
           const result = await this.executeToolCall(call, runId, taskLabel, abort.signal);
+          toolCount += 1;
+          if (result.ok && MILESTONE_TOOLS.has(call.name)) {
+            this.deps.onEvent?.({
+              type: "milestone",
+              runId,
+              sessionId: session.id,
+              name: call.name,
+              summary: this.toolSummaryOverride?.(call.name, call.arguments as Record<string, unknown>, result)
+            });
+          }
           this.sessions.appendMessage(session.id, {
             role: "tool",
             content: JSON.stringify(result.ok ? { ok: true, result: result.data } : { ok: false, error: result.error }),
@@ -451,6 +494,9 @@ export class AgentService {
 
       if (!this.error) {
         this.error = `Stopped after ${this.settings.maxIterations} steps without a final answer. Send "continue" or ask for the remaining work.`;
+        if (taskStarted) {
+          this.deps.onEvent?.({ type: "failed", runId, sessionId: session.id, label: taskLabel, message: this.error });
+        }
       }
       this.status = "idle";
       this.statusLine = null;
@@ -523,6 +569,13 @@ export class AgentService {
           ? (call.arguments as Record<string, unknown>)
           : {};
       const targetSummary = this.describeTarget(call.name, argsRecord) ?? activity.argsSummary ?? "";
+      this.deps.onEvent?.({
+        type: "approval-requested",
+        runId,
+        sessionId: this.sessions.active()?.id ?? "",
+        name: call.name,
+        destructive: Boolean(definition.destructive)
+      });
       const approved = await this.requestApproval(call, definition, targetSummary);
       if (!approved) {
         const result: ToolResult = { ok: false, error: "The user declined this operation." };

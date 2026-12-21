@@ -1,6 +1,6 @@
 {
   "name": "jsonforge",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Visual JSON UI editor for Minecraft: Bedrock Edition.",
   "author": {
     "name": "JsonForge Developer Team",
@@ -38,6 +38,8 @@
     "zustand": "^5.0.14"
   },
   "devDependencies": {
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
     "@types/node": "^26.4.0",
     "@types/react": "^19.2.16",
     "@types/react-dom": "^19.2.3",
