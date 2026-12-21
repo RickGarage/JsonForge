@@ -4,6 +4,35 @@ All notable changes to this project are documented here. Format based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioned with
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+* **AI Agent panel**. A dockable assistant (default layout right column, also
+  under the **AI** menu) that edits the open project through 29 schema-validated
+  tools backed by the existing services: project metadata, element tree,
+  properties, anchors/size/offset, selections, textures, undo/redo, JSON UI
+  rendering, `.jfproject` serialisation and addon builds. Each mutating call
+  goes through `HistoryService`, so it is one undo step. No shell, JS eval or
+  filesystem tools.
+* **OpenAI-compatible streaming client** (SSE, tool-call deltas, cancellation)
+  with per-provider settings (base URL, model, API key, active provider) and a
+  **Test connection** action. No provider is hardcoded.
+* **Credential bridge**. In Electron the API key is encrypted in the main
+  process with `safeStorage` (`ai-providers.json` under `userData`); the
+  renderer only sees `hasApiKey`. With no keychain (or in the web build) the
+  key stays in memory for the session only and is never written to disk.
+* Linux packaging polish: `executableName: jsonforge`, freedesktop `.desktop`
+  entry with `StartupWMClass=JsonForge`, `.jfproject` MIME type
+  `application/x-jsonforge-project` + file association, explicit deb depends
+  (GTK 3 / NSS / X11 / secret-service, no GNOME or KDE requirement) and x64
+  artifact names.
+* Repository links and publish target now point to `RickGarage/JsonForge`.
+* Vitest suite: 101 tests across node and jsdom environments covering SSE
+  parsing, tool schema validation, controller mutations/undo, agent run loop
+  and cancellation, credential bridge, main-process encrypted store and an
+  end-to-end run against a real local OpenAI-compatible SSE server.
+
 ## [0.2.1] - 2026-08-27
 
 ### Fixed
@@ -111,7 +140,7 @@ All notable changes to this project are documented here. Format based on
   and switches to an Idle presence when no project is open.
 * Auto-updater via `electron-updater` (`AutoUpdaterManager`). On startup the
   packaged app checks the configured GitHub release feed
-  (`jfbedrock/jsonforge`), shows an confirmation dialog when a newer
+  (`RickGarage/JsonForge`), shows an confirmation dialog when a newer
   version is available, downloads with a taskbar progress bar, then prompts
   for an immediate restart-and-install.
 * Local ambient type declarations for `discord-rpc` and `electron-updater`
@@ -133,7 +162,7 @@ All notable changes to this project are documented here. Format based on
   Vite build so the main process resolves them from `node_modules` at
   runtime.
 * Updated electron-builder `publish` block to point at the
-  `jfbedrock/jsonforge` GitHub repository.
+  `RickGarage/JsonForge` GitHub repository.
 
 ## [0.1.0] - 2026-05-25
 
@@ -144,8 +173,8 @@ All notable changes to this project are documented here. Format based on
   button, input_panel, toggle, custom), per-element property schema,
   bindings, undo/redo, JSON UI import/export, presets, Electron + web build.
 
-[Unreleased]: https://github.com/jfbedrock/jsonforge/compare/v0.2.1...HEAD
-[0.2.1]: https://github.com/jfbedrock/jsonforge/compare/v0.2.0...v0.2.1
-[0.2.0]: https://github.com/jfbedrock/jsonforge/compare/v0.1.1...v0.2.0
-[0.1.1]: https://github.com/jfbedrock/jsonforge/compare/v0.1.0...v0.1.1
-[0.1.0]: https://github.com/jfbedrock/jsonforge/releases/tag/v0.1.0
+[Unreleased]: https://github.com/RickGarage/JsonForge/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/RickGarage/JsonForge/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/RickGarage/JsonForge/compare/v0.1.1...v0.2.0
+[0.1.1]: https://github.com/RickGarage/JsonForge/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/RickGarage/JsonForge/releases/tag/v0.1.0

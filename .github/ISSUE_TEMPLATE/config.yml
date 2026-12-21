@@ -4,5 +4,5 @@ contact_links:
     url: mailto:contact@jsonforge.org
     about: Please report security issues privately via email. Do NOT open a public issue.
   - name: Question / discussion
-    url: https://github.com/jfbedrock/jsonforge/discussions
+    url: https://github.com/RickGarage/JsonForge/discussions
     about: Use Discussions for questions, ideas, and how-tos.

@@ -13,7 +13,7 @@ Only the latest **minor** release receives security fixes.
 
 **Please do not open a public GitHub issue for security problems.**
 
-Create a security from https://github.com/jfbedrock/jsonforge/security
+Create a security from https://github.com/RickGarage/JsonForge/security
 
 * A short description of the issue.
 * Steps to reproduce (a minimal `.jfproject`, a malicious JSON UI input,

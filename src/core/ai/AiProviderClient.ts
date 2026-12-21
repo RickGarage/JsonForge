@@ -1,0 +1,413 @@
+/**
+ * OpenAI-compatible chat completions client with streaming + function calling.
+ *
+ * Works in any runtime that has `fetch` and `TextDecoder` - the browser
+ * renderer, the Electron main process and Node test runners all qualify. No
+ * DOM APIs are used, and the API key never appears in any thrown error.
+ */
+import { SseParser } from "./SseParser";
+import {
+  AiChatRequest,
+  AiChatRequestMessage,
+  AiConnectionTestResult,
+  AiProviderConfig,
+  AiProviderError,
+  AiStreamEvent,
+  AiToolCall,
+  normalizeBaseUrl
+} from "./types";
+
+const DEFAULT_TIMEOUT_MS = 90_000;
+/** How long to wait for the first byte before giving up. */
+const CONNECT_TIMEOUT_MS = 30_000;
+
+interface WireToolCall {
+  id?: string;
+  type?: string;
+  index?: number;
+  function?: { name?: string; arguments?: string };
+}
+
+interface WireChoiceDelta {
+  role?: string;
+  content?: string | null;
+  tool_calls?: WireToolCall[];
+}
+
+interface WireChunk {
+  choices?: Array<{ delta?: WireChoiceDelta; message?: WireChoiceDelta; finish_reason?: string | null }>;
+  error?: { message?: string; type?: string; code?: string | number };
+}
+
+/** Builds the wire body for a chat request. */
+export function buildChatRequestBody(
+  config: AiProviderConfig,
+  request: AiChatRequest,
+  stream: boolean
+): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    model: config.model,
+    stream,
+    messages: request.messages.map(serializeMessage)
+  };
+  if (request.tools.length > 0) {
+    body["tools"] = request.tools.map(tool => ({
+      type: "function",
+      function: { name: tool.name, description: tool.description, parameters: tool.parameters }
+    }));
+    body["tool_choice"] = "auto";
+  }
+  const temperature = request.temperature ?? config.temperature;
+  if (typeof temperature === "number" && Number.isFinite(temperature)) body["temperature"] = temperature;
+  const maxTokens = request.maxTokens ?? config.maxTokens;
+  if (typeof maxTokens === "number" && maxTokens > 0) body["max_tokens"] = maxTokens;
+  return body;
+}
+
+function serializeMessage(message: AiChatRequestMessage): Record<string, unknown> {
+  const out: Record<string, unknown> = { role: message.role, content: message.content ?? "" };
+  if (message.role === "assistant" && message.toolCalls && message.toolCalls.length > 0) {
+    out["content"] = message.content ?? null;
+    out["tool_calls"] = message.toolCalls.map(call => ({
+      id: call.id,
+      type: "function",
+      function: {
+        name: call.name,
+        arguments: typeof call.arguments === "string" ? call.arguments : JSON.stringify(call.arguments ?? {})
+      }
+    }));
+  }
+  if (message.role === "tool") {
+    out["tool_call_id"] = message.toolCallId ?? "";
+    out["content"] = typeof message.content === "string" ? message.content : "";
+  }
+  return out;
+}
+
+function endpoint(config: AiProviderConfig): string {
+  const base = normalizeBaseUrl(config.baseUrl);
+  const path = (config.chatPath ?? "chat/completions").replace(/^\/+/, "");
+  if (base.endsWith("/" + path) || base.endsWith(path)) return base;
+  return `${base}/${path}`;
+}
+
+function headersFor(config: AiProviderConfig): Record<string, string> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "text/event-stream, application/json"
+  };
+  const key = config.apiKey?.trim();
+  if (key) headers["Authorization"] = `Bearer ${key}`;
+  for (const [name, value] of Object.entries(config.extraHeaders ?? {})) {
+    if (name && value) headers[name] = value;
+  }
+  return headers;
+}
+
+/** Combines the caller's signal with an inactivity timeout. */
+function linkedController(external: AbortSignal | undefined, timeoutMs: number): {
+  signal: AbortSignal;
+  touch(): void;
+  dispose(): void;
+  timedOut(): boolean;
+  cancelled(): boolean;
+} {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let wasTimeout = false;
+  let wasCancelled = false;
+
+  const arm = (ms: number) => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      wasTimeout = true;
+      controller.abort();
+    }, ms);
+  };
+  arm(Math.min(timeoutMs, CONNECT_TIMEOUT_MS));
+
+  const onExternal = () => {
+    wasCancelled = true;
+    controller.abort();
+  };
+  if (external) {
+    if (external.aborted) onExternal();
+    else external.addEventListener("abort", onExternal, { once: true });
+  }
+
+  return {
+    signal: controller.signal,
+    touch: () => arm(timeoutMs),
+    dispose: () => {
+      if (timer) clearTimeout(timer);
+      timer = null;
+      external?.removeEventListener("abort", onExternal);
+    },
+    timedOut: () => wasTimeout,
+    cancelled: () => wasCancelled
+  };
+}
+
+async function readErrorBody(response: Response): Promise<string> {
+  try {
+    const text = await response.text();
+    if (!text) return "";
+    try {
+      const parsed = JSON.parse(text) as { error?: { message?: string } | string; message?: string };
+      if (typeof parsed.error === "string") return parsed.error;
+      if (parsed.error && typeof parsed.error === "object" && parsed.error.message) return parsed.error.message;
+      if (typeof parsed.message === "string") return parsed.message;
+    } catch {
+      /* not JSON - fall through to the raw text */
+    }
+    return text.slice(0, 300);
+  } catch {
+    return "";
+  }
+}
+
+function toProviderError(status: number, detail: string): AiProviderError {
+  const suffix = detail ? ` - ${detail}` : "";
+  if (status === 401 || status === 403) {
+    return new AiProviderError("auth", `Authentication failed (HTTP ${status}). Check the API key.${suffix}`, { status });
+  }
+  if (status === 404) {
+    return new AiProviderError(
+      "config",
+      `Endpoint or model not found (HTTP 404). Check the base URL and model id.${suffix}`,
+      { status }
+    );
+  }
+  if (status === 429) {
+    return new AiProviderError("rate-limit", `Rate limited by the AI provider (HTTP 429).${suffix}`, { status });
+  }
+  if (status >= 500) {
+    return new AiProviderError("server", `AI provider error (HTTP ${status}).${suffix}`, { status });
+  }
+  return new AiProviderError("protocol", `Request rejected (HTTP ${status}).${suffix}`, { status });
+}
+
+/** Runs a streaming chat completion, yielding text deltas, tool calls and a final event. */
+export async function* streamChatCompletion(
+  config: AiProviderConfig,
+  request: AiChatRequest,
+  signal?: AbortSignal
+): AsyncGenerator<AiStreamEvent> {
+  if (!config.model?.trim()) {
+    yield { type: "error", message: "No model configured for this AI provider." };
+    return;
+  }
+  let url: string;
+  try {
+    url = endpoint(config);
+  } catch (error) {
+    yield { type: "error", message: error instanceof Error ? error.message : String(error) };
+    return;
+  }
+
+  const timeout = linkedController(signal, config.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers: headersFor(config),
+      body: JSON.stringify(buildChatRequestBody(config, request, true)),
+      signal: timeout.signal
+    });
+  } catch (error) {
+    timeout.dispose();
+    yield { type: "error", message: classifyFetchError(error, timeout) };
+    return;
+  }
+
+  if (!response.ok) {
+    const detail = await readErrorBody(response);
+    timeout.dispose();
+    yield { type: "error", message: toProviderError(response.status, detail).message };
+    return;
+  }
+
+  const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+
+  // Some gateways answer a stream request with a single JSON document.
+  if (contentType.includes("application/json")) {
+    try {
+      const doc = (await response.json()) as WireChunk;
+      if (doc.error?.message) throw new AiProviderError("server", doc.error.message);
+      const choice = doc.choices?.[0];
+      const message = choice?.message ?? choice?.delta ?? {};
+      if (typeof message.content === "string" && message.content.length > 0) {
+        yield { type: "text-delta", delta: message.content };
+      }
+      const calls = normalizeToolCalls(message.tool_calls ?? []);
+      if (calls.length > 0) yield { type: "tool-calls", calls };
+      yield { type: "done", finishReason: choice?.finish_reason ?? null };
+    } catch (error) {
+      yield { type: "error", message: `Invalid response from AI provider: ${describeUnknown(error)}` };
+    } finally {
+      timeout.dispose();
+    }
+    return;
+  }
+
+  if (!response.body) {
+    timeout.dispose();
+    yield { type: "error", message: "AI provider returned an empty response body." };
+    return;
+  }
+
+  const parser = new SseParser();
+  const decoder = new TextDecoder();
+  const reader = response.body.getReader();
+  const pending = new Map<number, { id: string; name: string; arguments: string }>();
+  let finishReason: string | null = null;
+  let sawAnything = false;
+
+  const processPayload = (payload: string, out: AiStreamEvent[]): void => {
+    const trimmed = payload.trim();
+    if (!trimmed) return;
+    if (trimmed === "[DONE]") {
+      finishReason = finishReason ?? "stop";
+      return;
+    }
+    let chunk: WireChunk;
+    try {
+      chunk = JSON.parse(trimmed) as WireChunk;
+    } catch {
+      // A provider that does not speak SSE at all sends raw JSON lines.
+      return;
+    }
+    if (chunk.error?.message) throw new AiProviderError("server", chunk.error.message);
+    const choice = chunk.choices?.[0];
+    if (!choice) return;
+    if (choice.finish_reason) finishReason = choice.finish_reason;
+    const delta = choice.delta ?? choice.message;
+    if (!delta) return;
+    if (typeof delta.content === "string" && delta.content.length > 0) {
+      sawAnything = true;
+      out.push({ type: "text-delta", delta: delta.content });
+    }
+    for (const call of delta.tool_calls ?? []) {
+      sawAnything = true;
+      const index = typeof call.index === "number" ? call.index : pending.size;
+      const entry = pending.get(index) ?? { id: call.id ?? `call_${index}`, name: "", arguments: "" };
+      if (call.id) entry.id = call.id;
+      if (call.function?.name) entry.name += call.function.name;
+      if (typeof call.function?.arguments === "string") entry.arguments += call.function.arguments;
+      pending.set(index, entry);
+    }
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      timeout.touch();
+      const text = decoder.decode(value, { stream: true });
+      const payloads = parser.push(text);
+      const events: AiStreamEvent[] = [];
+      for (const payload of payloads) processPayload(payload, events);
+      for (const event of events) yield event;
+    }
+    const tail = decoder.decode();
+    const events: AiStreamEvent[] = [];
+    for (const payload of [...parser.push(tail), ...parser.flush()]) processPayload(payload, events);
+    for (const event of events) yield event;
+
+    if (pending.size > 0) {
+      const calls: AiToolCall[] = [...pending.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([, entry]) => finalizeToolCall(entry));
+      yield { type: "tool-calls", calls };
+    }
+    if (!sawAnything && !finishReason) {
+      yield { type: "error", message: "The AI provider closed the stream without sending any content." };
+      return;
+    }
+    yield { type: "done", finishReason };
+  } catch (error) {
+    if (error instanceof AiProviderError) {
+      yield { type: "error", message: error.message };
+    } else {
+      yield { type: "error", message: classifyFetchError(error, timeout) };
+    }
+  } finally {
+    timeout.dispose();
+    try {
+      await reader.cancel();
+    } catch {
+      /* the stream is already gone */
+    }
+  }
+}
+
+function finalizeToolCall(entry: { id: string; name: string; arguments: string }): AiToolCall {
+  const raw = entry.arguments.trim();
+  if (!raw) return { id: entry.id, name: entry.name, arguments: {} };
+  try {
+    return { id: entry.id, name: entry.name, arguments: JSON.parse(raw) };
+  } catch (error) {
+    return {
+      id: entry.id,
+      name: entry.name,
+      arguments: {},
+      parseError: error instanceof Error ? error.message : String(error)
+    };
+  }
+}
+
+function normalizeToolCalls(calls: WireToolCall[]): AiToolCall[] {
+  return calls.map((call, index) => {
+    const entry = {
+      id: call.id ?? `call_${index}`,
+      name: call.function?.name ?? "",
+      arguments: call.function?.arguments ?? ""
+    };
+    return finalizeToolCall(entry);
+  });
+}
+
+function classifyFetchError(error: unknown, timeout: { timedOut(): boolean; cancelled(): boolean }): string {
+  if (timeout.cancelled()) return "Request cancelled.";
+  if (timeout.timedOut()) return "The AI provider did not respond in time (request timed out).";
+  if (error instanceof AiProviderError) return error.message;
+  if (error instanceof Error) {
+    if (error.name === "AbortError") return "Request cancelled.";
+    return `Network error while contacting the AI provider: ${error.message}`;
+  }
+  return `Network error while contacting the AI provider: ${String(error)}`;
+}
+
+function describeUnknown(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Sends a tiny chat request to check that URL, key and model work.
+ * Never throws; the result says what went wrong instead.
+ */
+export async function testProviderConnection(
+  config: AiProviderConfig,
+  signal?: AbortSignal
+): Promise<AiConnectionTestResult> {
+  const started = Date.now();
+  for await (const event of streamChatCompletion(
+    { ...config, timeoutMs: Math.min(config.timeoutMs ?? DEFAULT_TIMEOUT_MS, 30_000) },
+    {
+      messages: [{ role: "user", content: "Reply with the single word: ready" }],
+      tools: [],
+      maxTokens: 24,
+      temperature: 0
+    },
+    signal
+  )) {
+    if (event.type === "error") return { ok: false, message: event.message };
+    if (event.type === "text-delta") {
+      return { ok: true, message: "Connected", latencyMs: Date.now() - started, reply: event.delta.trim() };
+    }
+    if (event.type === "done") {
+      return { ok: true, message: "Connected", latencyMs: Date.now() - started };
+    }
+  }
+  return { ok: false, message: "No response from the AI provider." };
+}

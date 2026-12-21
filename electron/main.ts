@@ -5,6 +5,8 @@ import { readFile, writeFile, mkdir, readdir, stat, rm } from "node:fs/promises"
 import { homedir } from "node:os";
 import { DiscordRpcManager, DiscordActivityState } from "./DiscordRpcManager";
 import { AutoUpdaterManager } from "./AutoUpdaterManager";
+import { AiBridge } from "./AiBridge";
+import { AiProviderStore } from "./ai/AiProviderStore";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const isDev = !app.isPackaged;
@@ -93,7 +95,7 @@ class WindowManager {
   private iconPath(): string | undefined {
     if (process.platform === "win32") return join(process.resourcesPath ?? __dirname, "icons", "icon.ico");
     if (process.platform === "darwin") return join(process.resourcesPath ?? __dirname, "icons", "icon.icns");
-    return join(process.resourcesPath ?? __dirname, "icons", "icon.png");
+    return join(process.resourcesPath ?? __dirname, "icons", "png", "512x512.png");
   }
 }
 
@@ -248,6 +250,12 @@ class AppMenu {
         ]
       },
       {
+        label: "AI",
+        submenu: [
+          { label: "AI Provider Settings...", click: () => window.webContents.send("menu:aiSettings") }
+        ]
+      },
+      {
         label: "View",
         submenu: [
           { role: "reload" },
@@ -297,6 +305,8 @@ class JsonForgeApp {
   private readonly appMenu = new AppMenu();
   private readonly discordRpc = new DiscordRpcManager();
   private readonly discordBridge = new DiscordBridge(this.discordRpc);
+  private readonly aiStore = new AiProviderStore();
+  private readonly aiBridge = new AiBridge(this.aiStore);
   private readonly updater = new AutoUpdaterManager();
 
   public bootstrap(): void {
@@ -329,6 +339,7 @@ class JsonForgeApp {
       this.worldBridge.register();
       this.dialogBridge.register(() => this.windowManager.get());
       this.discordBridge.register();
+      this.aiBridge.register();
       ipcMain.handle("file:consumeOpenRequest", () => this.pending.consume());
 
       const window = this.windowManager.create();
@@ -339,6 +350,7 @@ class JsonForgeApp {
 
     app.on("window-all-closed", () => {
       this.discordRpc.destroy();
+      this.aiBridge.dispose();
       if (process.platform !== "darwin") app.quit();
     });
 

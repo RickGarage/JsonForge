@@ -13,6 +13,22 @@ const bridge = {
     stat: (path) => ipcRenderer.invoke("fs:stat", path)
   },
 
+  ai: {
+    getState: () => ipcRenderer.invoke("ai:getState"),
+    saveProvider: (input) => ipcRenderer.invoke("ai:saveProvider", input),
+    removeProvider: (id) => ipcRenderer.invoke("ai:removeProvider", id),
+    setActive: (id) => ipcRenderer.invoke("ai:setActive", id),
+    clearApiKey: (id) => ipcRenderer.invoke("ai:clearApiKey", id),
+    testConnection: (request) => ipcRenderer.invoke("ai:testConnection", request),
+    chat: (runId, providerId, request) => ipcRenderer.invoke("ai:chat", { runId, providerId, request }),
+    cancel: (runId) => ipcRenderer.invoke("ai:cancel", runId),
+    onEvent(handler) {
+      const listener = (_event, payload) => handler(payload);
+      ipcRenderer.on("ai:event", listener);
+      return () => ipcRenderer.removeListener("ai:event", listener);
+    }
+  },
+
   dialog: {
     openFile: (filters) => ipcRenderer.invoke("dialog:openFile", filters),
     openDirectory: () => ipcRenderer.invoke("dialog:openDirectory"),

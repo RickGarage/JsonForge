@@ -50,6 +50,23 @@ const bridge = {
     }
   },
 
+  ai: {
+    getState: () => ipcRenderer.invoke("ai:getState"),
+    saveProvider: (input: unknown) => ipcRenderer.invoke("ai:saveProvider", input),
+    removeProvider: (id: string) => ipcRenderer.invoke("ai:removeProvider", id),
+    setActive: (id: string | null) => ipcRenderer.invoke("ai:setActive", id),
+    clearApiKey: (id: string) => ipcRenderer.invoke("ai:clearApiKey", id),
+    testConnection: (request: unknown) => ipcRenderer.invoke("ai:testConnection", request),
+    chat: (runId: string, providerId: string, request: unknown): Promise<void> =>
+      ipcRenderer.invoke("ai:chat", { runId, providerId, request }),
+    cancel: (runId: string): Promise<void> => ipcRenderer.invoke("ai:cancel", runId),
+    onEvent: (handler: (payload: { runId: string; event: unknown }) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, payload: { runId: string; event: unknown }) => handler(payload);
+      ipcRenderer.on("ai:event", listener);
+      return () => ipcRenderer.removeListener("ai:event", listener);
+    }
+  },
+
   discord: {
     setActivity: (activity: {
       state?: string;

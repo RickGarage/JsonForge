@@ -24,6 +24,17 @@ interface JsonForgeApi {
   menu: {
     on(channel: string, handler: () => void): () => void;
   };
+  ai: {
+    getState(): Promise<unknown>;
+    saveProvider(input: unknown): Promise<unknown>;
+    removeProvider(id: string): Promise<void>;
+    setActive(id: string | null): Promise<void>;
+    clearApiKey(id: string): Promise<void>;
+    testConnection(request: unknown): Promise<unknown>;
+    chat(runId: string, providerId: string, request: unknown): Promise<void>;
+    cancel(runId: string): Promise<void>;
+    onEvent(handler: (payload: { runId: string; event: unknown }) => void): () => void;
+  };
   discord: {
     setActivity(activity: {
       state?: string;

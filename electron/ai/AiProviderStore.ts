@@ -1,0 +1,227 @@
+/**
+ * Main-process storage for AI provider configuration and API keys.
+ *
+ * Keys are encrypted with Electron `safeStorage` (the OS keychain) whenever it
+ * is available. There is no silent plaintext fallback: if secure storage is
+ * unavailable the key is kept in memory for this session only, and the state
+ * tells the settings UI that (`secureStorageAvailable: false`).
+ */
+import { app, safeStorage } from "electron";
+import { mkdir, readFile, writeFile, rename } from "node:fs/promises";
+import { join } from "node:path";
+
+export interface AiProviderConfig {
+  id: string;
+  name: string;
+  baseUrl: string;
+  model: string;
+  apiKey?: string;
+  temperature?: number;
+  maxTokens?: number;
+  timeoutMs?: number;
+  extraHeaders?: Record<string, string>;
+  chatPath?: string;
+  protocol?: "openai-compatible";
+}
+
+export interface AiProviderInfo extends Omit<AiProviderConfig, "apiKey"> {
+  hasApiKey: boolean;
+  secure: boolean;
+}
+
+export interface AiProviderStoreState {
+  providers: AiProviderInfo[];
+  activeId: string | null;
+  credentialStorage: "safeStorage" | "session";
+  secureStorageAvailable: boolean;
+}
+
+export interface AiProviderInput extends Omit<AiProviderConfig, "id"> {
+  id?: string;
+}
+
+interface StoredKey {
+  /** "safeStorage" = base64 of safeStorage.encryptString, "session" = not persisted. */
+  storage: "safeStorage" | "session";
+  value: string;
+}
+
+interface StoredProvider extends Omit<AiProviderConfig, "apiKey"> {
+  key?: StoredKey;
+}
+
+interface StoreFile {
+  version: 1;
+  providers: StoredProvider[];
+  activeId: string | null;
+}
+
+export class AiProviderStore {
+  private providers = new Map<string, StoredProvider>();
+  private activeId: string | null = null;
+  private loaded = false;
+  /** Session-only keys when the OS keychain is unavailable. */
+  private readonly sessionKeys = new Map<string, string>();
+
+  private filePath(): string {
+    return join(app.getPath("userData"), "ai-providers.json");
+  }
+
+  public secureAvailable(): boolean {
+    try {
+      return safeStorage.isEncryptionAvailable();
+    } catch {
+      return false;
+    }
+  }
+
+  public async load(): Promise<void> {
+    if (this.loaded) return;
+    this.loaded = true;
+    try {
+      const text = await readFile(this.filePath(), "utf-8");
+      const parsed = JSON.parse(text) as Partial<StoreFile>;
+      if (parsed.version !== 1) return;
+      this.activeId = parsed.activeId ?? null;
+      for (const provider of parsed.providers ?? []) {
+        if (!provider || typeof provider.id !== "string") continue;
+        // A key written as "session" should not have been persisted; drop it.
+        const safe = provider.key?.storage === "safeStorage" ? provider.key : undefined;
+        this.providers.set(provider.id, { ...provider, key: safe });
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code !== "ENOENT") console.warn("[ai] could not read provider store:", (error as Error).message);
+    }
+  }
+
+  private async persist(): Promise<void> {
+    const payload: StoreFile = {
+      version: 1,
+      activeId: this.activeId,
+      providers: [...this.providers.values()]
+    };
+    try {
+      const path = this.filePath();
+      await mkdir(join(path, ".."), { recursive: true });
+      const tmp = `${path}.tmp`;
+      await writeFile(tmp, JSON.stringify(payload, null, 2), { encoding: "utf-8", mode: 0o600 });
+      await rename(tmp, path);
+    } catch (error) {
+      console.warn("[ai] could not persist provider store:", (error as Error).message);
+    }
+  }
+
+  private decryptKey(provider: StoredProvider): string | undefined {
+    const session = this.sessionKeys.get(provider.id);
+    if (session !== undefined) return session;
+    if (!provider.key) return undefined;
+    if (provider.key.storage === "safeStorage") {
+      try {
+        if (!this.secureAvailable()) return undefined;
+        return safeStorage.decryptString(Buffer.from(provider.key.value, "base64"));
+      } catch (error) {
+        console.warn("[ai] could not decrypt API key:", (error as Error).message);
+        return undefined;
+      }
+    }
+    return undefined;
+  }
+
+  public info(provider: StoredProvider): AiProviderInfo {
+    const { key: _key, ...rest } = provider;
+    const apiKey = this.decryptKey(provider);
+    return {
+      ...rest,
+      hasApiKey: Boolean(apiKey && apiKey.length > 0),
+      secure: this.secureAvailable() && !this.sessionKeys.has(provider.id)
+    };
+  }
+
+  public state(): AiProviderStoreState {
+    const available = this.secureAvailable();
+    return {
+      providers: [...this.providers.values()].map(provider => this.info(provider)),
+      activeId: this.activeId,
+      credentialStorage: available ? "safeStorage" : "session",
+      secureStorageAvailable: available
+    };
+  }
+
+  public infos(): AiProviderInfo[] {
+    return [...this.providers.values()].map(provider => this.info(provider));
+  }
+
+  public get(id: string): AiProviderConfig | undefined {
+    const stored = this.providers.get(id);
+    if (!stored) return undefined;
+    const apiKey = this.decryptKey(stored);
+    return { ...stored, apiKey };
+  }
+
+  public async save(input: AiProviderInput): Promise<AiProviderInfo> {
+    const id = input.id && this.providers.has(input.id) ? input.id : input.id ?? `provider-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const existing = this.providers.get(id);
+    const { apiKey: incomingKey, ...rest } = input;
+
+    const provider: StoredProvider = {
+      ...existing,
+      ...rest,
+      id,
+      name: (input.name ?? "").trim() || "AI Provider",
+      baseUrl: (input.baseUrl ?? "").trim(),
+      model: (input.model ?? "").trim(),
+      protocol: "openai-compatible"
+    };
+
+    // undefined apiKey means "leave the stored key alone"; "" clears it.
+    if (incomingKey !== undefined && incomingKey !== null) {
+      const key = String(incomingKey).trim();
+      if (key.length === 0) {
+        provider.key = undefined;
+        this.sessionKeys.delete(id);
+      } else if (this.secureAvailable()) {
+        const encrypted = safeStorage.encryptString(key).toString("base64");
+        provider.key = { storage: "safeStorage", value: encrypted };
+        this.sessionKeys.delete(id);
+      } else {
+        // No keychain: keep the key out of the file and in memory for this session.
+        provider.key = undefined;
+        this.sessionKeys.set(id, key);
+      }
+    }
+
+    this.providers.set(id, provider);
+    if (!this.activeId) this.activeId = id;
+    await this.persist();
+    return this.info(provider);
+  }
+
+  public async remove(id: string): Promise<void> {
+    this.providers.delete(id);
+    this.sessionKeys.delete(id);
+    if (this.activeId === id) this.activeId = this.providers.keys().next().value ?? null;
+    await this.persist();
+  }
+
+  public async setActive(id: string | null): Promise<void> {
+    this.activeId = id && this.providers.has(id) ? id : null;
+    await this.persist();
+  }
+
+  public async clearApiKey(id: string): Promise<void> {
+    const provider = this.providers.get(id);
+    if (!provider) return;
+    provider.key = undefined;
+    this.sessionKeys.delete(id);
+    await this.persist();
+  }
+
+  /** Resets the in-memory state; used by tests. */
+  public reset(): void {
+    this.providers.clear();
+    this.sessionKeys.clear();
+    this.activeId = null;
+    this.loaded = false;
+  }
+}
