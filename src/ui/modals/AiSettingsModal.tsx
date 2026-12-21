@@ -64,6 +64,8 @@ export function AiSettingsModal({ open, onClose }: Props) {
   const activeProviderId = useAgentStore(s => s.activeProviderId);
   const credentialStorage = useAgentStore(s => s.credentialStorage);
   const secureStorageAvailable = useAgentStore(s => s.secureStorageAvailable);
+  const storageBackend = useAgentStore(s => s.storageBackend);
+  const storageDescription = useAgentStore(s => s.storageDescription);
   const providerMessage = useAgentStore(s => s.providerMessage);
   const providerError = useAgentStore(s => s.providerError);
   const testingConnection = useAgentStore(s => s.testingConnection);
@@ -76,6 +78,8 @@ export function AiSettingsModal({ open, onClose }: Props) {
   const testConnection = useAgentStore(s => s.testConnection);
   const clearConnectionResult = useAgentStore(s => s.clearConnectionResult);
   const clearProviderMessage = useAgentStore(s => s.clearProviderMessage);
+  const approvalPolicy = useAgentStore(s => s.approvalPolicy);
+  const setApprovalPolicy = useAgentStore(s => s.setApprovalPolicy);
 
   const [form, setForm] = useState<FormState>(blankForm());
   const [formError, setFormError] = useState<string | null>(null);
@@ -316,12 +320,22 @@ export function AiSettingsModal({ open, onClose }: Props) {
                   </button>
                 )}
               </div>
-              <span className="jf-form__hint">
-                {secureStorageAvailable
-                  ? "Keys are encrypted with the operating system keychain (Electron safeStorage) and never sent to the UI."
-                  : credentialStorage === "session"
-                    ? "This build has no OS keychain available: the key is kept in memory for this session and never written to disk."
-                    : "The key is kept in memory for this session only."}
+              <span
+                className={
+                  "jf-form__hint jf-aisettings__storage-hint" +
+                  (secureStorageAvailable ? " jf-aisettings__storage-hint--secure" : " jf-aisettings__storage-hint--session")
+                }
+              >
+                {storageDescription ??
+                  (secureStorageAvailable
+                    ? "Keys are encrypted with the operating system keychain and never sent to the UI."
+                    : "No OS keychain available: the key is kept in memory for this session and never written to disk.")}
+                {storageBackend && (
+                  <>
+                    {" "}
+                    <code>backend: {storageBackend}</code>
+                  </>
+                )}
               </span>
             </div>
 
@@ -415,6 +429,32 @@ export function AiSettingsModal({ open, onClose }: Props) {
               )}
             </div>
           )}
+
+          <div className="jf-aisettings__safety">
+            <div className="jf-aisettings__safety-head">
+              <ShieldCheck size={13} strokeWidth={2} /> Agent safety
+            </div>
+            <div className="jf-form__row">
+              <label htmlFor="ai-approval-policy">Approval policy</label>
+              <select
+                id="ai-approval-policy"
+                className="jf-input"
+                value={approvalPolicy}
+                onChange={e => setApprovalPolicy(e.target.value as typeof approvalPolicy)}
+              >
+                <option value="destructive">Ask before destructive actions (default)</option>
+                <option value="all-mutations">Ask before every change</option>
+                <option value="never">Never ask (destructive actions run immediately)</option>
+              </select>
+              <span className="jf-form__hint">
+                {approvalPolicy === "destructive"
+                  ? "Normal edits run automatically. Deleting elements always asks for your approval first."
+                  : approvalPolicy === "all-mutations"
+                    ? "Every tool call that changes the project waits for your approval."
+                    : "Not recommended: the agent can delete elements without asking. You can still Undo."}
+              </span>
+            </div>
+          </div>
 
           <div className="jf-aisettings__actions">
             {form.id && (

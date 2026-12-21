@@ -73,6 +73,10 @@ export interface AiProviderStoreState {
   /** How keys are stored in this build, for the settings UI to explain. */
   credentialStorage: "safeStorage" | "session";
   secureStorageAvailable: boolean;
+  /** Electron safeStorage backend on Linux (gnome_libsecret, basic_text, ...). */
+  storageBackend?: string;
+  /** Human-readable explanation of the storage mode, shown in settings. */
+  storageDescription?: string;
 }
 
 export interface AiChatRequestMessage {

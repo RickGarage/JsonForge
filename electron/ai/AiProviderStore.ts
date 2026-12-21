@@ -1,14 +1,21 @@
 /**
  * Main-process storage for AI provider configuration and API keys.
  *
- * Keys are encrypted with Electron `safeStorage` (the OS keychain) whenever it
- * is available. There is no silent plaintext fallback: if secure storage is
- * unavailable the key is kept in memory for this session only, and the state
- * tells the settings UI that (`secureStorageAvailable: false`).
+ * Keys are encrypted with Electron `safeStorage` (the OS keychain) whenever a
+ * genuinely secure backend is available. On Linux we inspect
+ * `safeStorage.getSelectedStorageBackend()`: `gnome_libsecret`, `kwallet*` are
+ * real keychains, while `basic_text` is Electron's hardcoded-key obfuscation
+ * and is NOT treated as a keychain. There is no silent plaintext fallback: if
+ * no secure backend is usable the key is kept in memory for this session only
+ * and the state says so (`credentialStorage: "session"`).
  */
 import { app, safeStorage } from "electron";
 import { mkdir, readFile, writeFile, rename } from "node:fs/promises";
 import { join } from "node:path";
+
+export type SafeStorageBackend = ReturnType<typeof safeStorage.getSelectedStorageBackend>;
+
+export type CredentialStorageKind = "safeStorage" | "session";
 
 export interface AiProviderConfig {
   id: string;
@@ -32,8 +39,12 @@ export interface AiProviderInfo extends Omit<AiProviderConfig, "apiKey"> {
 export interface AiProviderStoreState {
   providers: AiProviderInfo[];
   activeId: string | null;
-  credentialStorage: "safeStorage" | "session";
+  credentialStorage: CredentialStorageKind;
   secureStorageAvailable: boolean;
+  /** Which OS backend safeStorage selected (`gnome_libsecret`, `basic_text`, ...). */
+  storageBackend: SafeStorageBackend | "unknown";
+  /** Human-readable reason for the current storage mode, shown in settings. */
+  storageDescription: string;
 }
 
 export interface AiProviderInput extends Omit<AiProviderConfig, "id"> {
@@ -67,12 +78,68 @@ export class AiProviderStore {
     return join(app.getPath("userData"), "ai-providers.json");
   }
 
+  /** Raw backend reported by Electron (falls back to "unknown"). */
+  public backend(): SafeStorageBackend | "unknown" {
+    try {
+      if (typeof safeStorage.getSelectedStorageBackend === "function") {
+        return safeStorage.getSelectedStorageBackend();
+      }
+    } catch {
+      /* not supported or called before app ready */
+    }
+    return "unknown";
+  }
+
+  /**
+   * True only when Electron can encrypt with a real OS keychain. On Linux,
+   * `basic_text` (hardcoded password, obfuscation only) is explicitly not
+   * secure; `gnome_libsecret` / `kwallet*` are.
+   */
   public secureAvailable(): boolean {
     try {
-      return safeStorage.isEncryptionAvailable();
+      if (!safeStorage.isEncryptionAvailable()) return false;
+      if (process.platform !== "linux") return true;
+      const backend = this.backend();
+      if (backend === "basic_text") return false;
+      if (backend === "unknown") {
+        // Electron could not tell us which backend it picked. Accept only if
+        // encryption is available - this is the pre-backend-API fallback.
+        return true;
+      }
+      return true;
     } catch {
       return false;
     }
+  }
+
+  /** Explains the current credential storage mode for the settings UI. */
+  public storageDescription(): string {
+    const backend = this.backend();
+    if (this.secureAvailable()) {
+      switch (backend) {
+        case "gnome_libsecret":
+          return "API keys are encrypted by the OS keychain (libsecret / GNOME Keyring).";
+        case "kwallet":
+        case "kwallet5":
+        case "kwallet6":
+          return "API keys are encrypted by the OS keychain (KWallet).";
+        default:
+          return process.platform === "linux"
+            ? "API keys are encrypted by the OS keychain."
+            : "API keys are encrypted by the OS keychain.";
+      }
+    }
+    if (process.platform === "linux" && backend === "basic_text") {
+      return (
+        "No OS keychain is available (Electron fell back to basic_text, which is not a real keychain). " +
+        "API keys are kept in memory for this session only and are never written to disk. " +
+        "To persist keys, install gnome-keyring or KWallet and unlock it."
+      );
+    }
+    if (!safeStorage.isEncryptionAvailable()) {
+      return "Secure storage is unavailable on this system. API keys are kept in memory for this session only and are never written to disk.";
+    }
+    return "API keys are kept in memory for this session only and are never written to disk.";
   }
 
   public async load(): Promise<void> {
@@ -118,6 +185,8 @@ export class AiProviderStore {
     if (!provider.key) return undefined;
     if (provider.key.storage === "safeStorage") {
       try {
+        // Only decrypt when a secure backend is available; when the keychain
+        // has gone away the stored blob is unreadable by design.
         if (!this.secureAvailable()) return undefined;
         return safeStorage.decryptString(Buffer.from(provider.key.value, "base64"));
       } catch (error) {
@@ -144,7 +213,9 @@ export class AiProviderStore {
       providers: [...this.providers.values()].map(provider => this.info(provider)),
       activeId: this.activeId,
       credentialStorage: available ? "safeStorage" : "session",
-      secureStorageAvailable: available
+      secureStorageAvailable: available,
+      storageBackend: this.backend(),
+      storageDescription: this.storageDescription()
     };
   }
 

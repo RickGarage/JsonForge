@@ -6,7 +6,7 @@
  * names the tool's neighbours and the common mistakes.
  */
 import { ProjectController } from "../ProjectController";
-import { ANCHORS, ToolDefinition, ToolResult, errorResult, okResult } from "./types";
+import { ANCHORS, ToolContext, ToolDefinition, ToolResult, errorResult, okResult } from "./types";
 
 const ANCHOR_ENUM = [...ANCHORS];
 
@@ -608,13 +608,20 @@ function message(error: unknown): string {
 
 /** Builds the full list of built-in tools bound to a controller. */
 export function createBuiltinTools(controller: ProjectController): ToolDefinition[] {
-  return [
+  const tools = [
     ...buildProjectTools(controller),
     ...buildElementTools(controller),
     ...buildPropertyTools(controller),
     ...buildEditorTools(controller),
     ...buildExportTools(controller)
   ];
+  // Every tool runs under the task's run id so all mutations of one agent
+  // request are recorded in the same history transaction (one Undo step).
+  return tools.map(tool => ({
+    ...tool,
+    handler: (args: Record<string, unknown>, ctx: ToolContext) =>
+      controller.withTask(ctx?.runId, () => tool.handler(args, ctx))
+  }));
 }
 
 /** Names of the tools that mutate the project (for UI badges and tests). */

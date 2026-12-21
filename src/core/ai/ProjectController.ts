@@ -63,9 +63,72 @@ interface CommitPlan {
 
 export class ProjectController {
   private readonly deps: ProjectControllerDeps;
+  /** Run id of the agent task currently executing (set by `withTask`). */
+  private currentRunId: string | null = null;
 
   public constructor(deps: ProjectControllerDeps = defaultDeps) {
     this.deps = deps;
+  }
+
+  // ---------------------------------------------------------------- task scope
+
+  /**
+   * Opens a history transaction for one AI task (one user request / one agent
+   * run id). Every mutation committed while the task is open - and only those
+   * - is grouped into one composite history entry.
+   */
+  public beginTask(runId: string, label = "AI task"): void {
+    this.history().beginTransaction(runId, label);
+  }
+
+  /** Closes the task transaction and records it as one Undo step. */
+  public endTask(runId: string): void {
+    this.history().commitTransaction(runId);
+  }
+
+  /** Current transaction id, or null when no task is open. */
+  public activeTaskId(): string | null {
+    return this.history().currentTransactionId();
+  }
+
+  /**
+   * Runs a tool handler body under a run id. If an agent task transaction is
+   * not open yet it is opened here, so even a bare ToolRegistry call groups
+   * its mutations under the run id it was given.
+   */
+  public withTask<T>(runId: string | undefined, fn: () => T): T {
+    if (!runId) return fn();
+    const history = this.history();
+    // If an agent task transaction is already open (AgentService.beginTask),
+    // the tool joins it. Otherwise this call opens its own scoped transaction
+    // and closes it as soon as the handler returns, so a bare tool invocation
+    // is still exactly one Undo step.
+    const openedHere = !history.transactionActive();
+    if (openedHere) history.beginTransaction(runId, "AI task");
+    const previous = this.currentRunId;
+    this.currentRunId = runId;
+    const finish = (): void => {
+      this.currentRunId = previous;
+      if (openedHere) history.commitTransaction(runId);
+    };
+    let result: T;
+    try {
+      result = fn();
+    } catch (error) {
+      finish();
+      throw error;
+    }
+    const maybePromise = result as unknown as { then?: (onFulfilled: () => void, onRejected: () => void) => unknown } | null;
+    if (maybePromise && typeof maybePromise.then === "function") {
+      return Promise.resolve(result).finally(finish) as unknown as T;
+    }
+    finish();
+    return result;
+  }
+
+  /** Id of the run currently executing, when inside `withTask`. */
+  public getCurrentRunId(): string | null {
+    return this.currentRunId;
   }
 
   // ---------------------------------------------------------------- services
@@ -110,9 +173,17 @@ export class ProjectController {
     return type;
   }
 
-  /** Runs a mutation as one history command and refreshes the store. */
+  /**
+   * Runs a mutation as one history command and refreshes the store. When an
+   * agent task is open the command is recorded into its transaction instead
+   * of the top-level history, so the whole task is one Undo step.
+   */
   private commit(plan: CommitPlan): void {
     const history = this.history();
+    const runId = this.currentRunId ?? history.currentTransactionId();
+    if (runId && !history.transactionActive()) {
+      history.beginTransaction(runId, "AI task");
+    }
     history.execute({
       label: plan.label,
       apply: plan.apply,
@@ -189,7 +260,9 @@ export class ProjectController {
       updatedAt: Date.now()
     };
     project.set(meta, root);
-    this.history().clear();
+    // A newly created project replaces the previous document, so earlier
+    // history no longer applies - but an in-flight agent task stays open.
+    this.history().clear({ keepTransaction: true });
     this.selection().clear();
     this.deps.notify();
     return { created: true, id: meta.id, name: meta.name, namespace: meta.namespace, template, rootId: root.id };

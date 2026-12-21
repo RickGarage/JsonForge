@@ -8,8 +8,14 @@
  */
 
 export interface ToolContext {
-  /** Id of the in-flight agent run, for progress reporting. */
+  /**
+   * Stable id of the current agent task (one user request = one run). Every
+   * tool call made for the same request shares this id, which is also the
+   * history transaction id grouping all its project mutations.
+   */
   runId: string;
+  /** Human-readable label for the task, used as the Undo entry label. */
+  taskLabel?: string;
   signal?: AbortSignal;
 }
 

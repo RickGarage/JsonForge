@@ -248,13 +248,30 @@ export function AgentPanel({ onOpenSettings }: Props) {
         )}
 
         {snapshot.pendingApproval && (
-          <div className="jf-agent__approval">
+          <div
+            className={
+              "jf-agent__approval" + (snapshot.pendingApproval.destructive ? " jf-agent__approval--destructive" : "")
+            }
+            role="alertdialog"
+            aria-label="Approve tool call"
+          >
             <ShieldAlert size={14} strokeWidth={2} />
-            <div>
-              <div className="jf-agent__approval-title">Approve tool call?</div>
+            <div className="jf-agent__approval-body">
+              <div className="jf-agent__approval-title">
+                {snapshot.pendingApproval.destructive
+                  ? `Approve destructive operation: ${snapshot.pendingApproval.name}?`
+                  : `Approve tool call: ${snapshot.pendingApproval.name}?`}
+              </div>
               <code className="jf-agent__approval-call">
-                {snapshot.pendingApproval.name}({summarizeArguments(snapshot.pendingApproval.args)})
+                {snapshot.pendingApproval.name}(
+                {snapshot.pendingApproval.targetSummary ?? summarizeArguments(snapshot.pendingApproval.args)})
               </code>
+              {snapshot.pendingApproval.destructive && snapshot.pendingApproval.targetSummary && (
+                <div className="jf-agent__approval-target">
+                  Affects: <strong>{snapshot.pendingApproval.targetSummary}</strong>
+                </div>
+              )}
+              <div className="jf-agent__approval-desc">{snapshot.pendingApproval.description}</div>
             </div>
             <div className="jf-agent__approval-actions">
               <button type="button" className="jf-btn jf-btn--primary" onClick={() => resolveApproval(true)}>

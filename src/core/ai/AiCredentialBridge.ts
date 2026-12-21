@@ -114,7 +114,10 @@ class WebProviderStore {
       providers: this.infos(),
       activeId: this.activeId,
       credentialStorage: "session",
-      secureStorageAvailable: false
+      secureStorageAvailable: false,
+      storageBackend: "web",
+      storageDescription:
+        "This browser build has no OS keychain. API keys stay in memory for this tab only and are never written to storage."
     };
   }
 

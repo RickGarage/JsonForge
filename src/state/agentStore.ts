@@ -28,7 +28,34 @@ if (toolRegistry.list().length === 0) {
 
 export const agentService = new AgentService({
   transport: (providerId, request, signal) => aiBridge.chat(providerId, request, signal),
-  registry: toolRegistry
+  registry: toolRegistry,
+  // One user request = one history transaction: every tool call it makes is
+  // recorded into the same composite command, so one Undo reverts the task.
+  onTaskStart: (runId, label) => projectController.beginTask(runId, label),
+  onTaskEnd: runId => projectController.endTask(runId),
+  // Show element names rather than opaque ids in the approval prompt.
+  describeTarget: (name, args) => {
+    const ids = Array.isArray(args["elementIds"])
+      ? (args["elementIds"] as unknown[])
+      : args["elementId"] !== undefined
+        ? [args["elementId"]]
+        : [];
+    if (ids.length === 0) return undefined;
+    const labels: string[] = [];
+    for (const raw of ids) {
+      const id = String(raw);
+      let label = id.slice(0, 12);
+      try {
+        const details = projectController.getElementDetails(id) as { name?: string; typeId?: string; path?: string };
+        if (details?.name) label = `${details.name} (${details.typeId ?? "element"})`;
+      } catch {
+        /* element may not exist; keep the id */
+      }
+      labels.push(label);
+    }
+    const verb = name === "delete_element" ? "Delete" : "Affects";
+    return `${verb}: ${labels.join(", ")}`;
+  }
 });
 agentService.setToolSummarizer((name, args, result) => summarizeToolResult(name, args, result));
 
@@ -41,6 +68,8 @@ interface AgentUiState {
   activeProviderId: string | null;
   credentialStorage: "safeStorage" | "session";
   secureStorageAvailable: boolean;
+  storageBackend: string | null;
+  storageDescription: string | null;
   providerMessage: string | null;
   providerError: string | null;
   testingConnection: boolean;
@@ -64,6 +93,21 @@ interface AgentUiState {
   clearConversation(): void;
   selectConversation(id: string): void;
   updateSettings(patch: Partial<AgentSettings>): void;
+  approvalPolicy: import("../core/ai/AgentService").ApprovalPolicy;
+  setApprovalPolicy(policy: import("../core/ai/AgentService").ApprovalPolicy): void;
+}
+
+const APPROVAL_STORAGE_KEY = "jsonforge.ai.approvalPolicy.v1";
+
+/** Reads the persisted approval policy (defaults to the safe "destructive"). */
+function loadApprovalPolicy(): import("../core/ai/AgentService").ApprovalPolicy {
+  try {
+    const stored = localStorage.getItem(APPROVAL_STORAGE_KEY);
+    if (stored === "destructive" || stored === "all-mutations" || stored === "never") return stored;
+  } catch {
+    /* storage unavailable */
+  }
+  return "destructive";
 }
 
 let subscribed = false;
@@ -75,10 +119,23 @@ export const useAgentStore = create<AgentUiState>((set, get) => ({
   activeProviderId: null,
   credentialStorage: "session",
   secureStorageAvailable: false,
+  storageBackend: null,
+  storageDescription: null,
   providerMessage: null,
   providerError: null,
   testingConnection: false,
   connectionResult: null,
+  approvalPolicy: loadApprovalPolicy(),
+
+  setApprovalPolicy: policy => {
+    try {
+      localStorage.setItem(APPROVAL_STORAGE_KEY, policy);
+    } catch {
+      /* storage unavailable: the session still uses the policy */
+    }
+    agentService.setSettings({ approvalPolicy: policy });
+    set({ approvalPolicy: policy, snapshot: agentService.getSnapshot() });
+  },
 
   init: async () => {
     if (!subscribed) {
@@ -90,6 +147,7 @@ export const useAgentStore = create<AgentUiState>((set, get) => ({
       });
     }
     if (get().initialized) return;
+    agentService.setSettings({ approvalPolicy: get().approvalPolicy });
     try {
       const state = await aiBridge.getState();
       set({
@@ -97,7 +155,9 @@ export const useAgentStore = create<AgentUiState>((set, get) => ({
         providers: state.providers,
         activeProviderId: state.activeId,
         credentialStorage: state.credentialStorage,
-        secureStorageAvailable: state.secureStorageAvailable
+        secureStorageAvailable: state.secureStorageAvailable,
+        storageBackend: state.storageBackend ?? null,
+        storageDescription: state.storageDescription ?? null
       });
       agentService.setProvider(state.activeId);
     } catch (error) {
@@ -111,7 +171,9 @@ export const useAgentStore = create<AgentUiState>((set, get) => ({
       providers: state.providers,
       activeProviderId: state.activeId,
       credentialStorage: state.credentialStorage,
-      secureStorageAvailable: state.secureStorageAvailable
+      secureStorageAvailable: state.secureStorageAvailable,
+      storageBackend: state.storageBackend ?? null,
+      storageDescription: state.storageDescription ?? null
     });
     agentService.setProvider(state.activeId);
   },
@@ -132,6 +194,8 @@ export const useAgentStore = create<AgentUiState>((set, get) => ({
         activeProviderId: state.activeId,
         credentialStorage: state.credentialStorage,
         secureStorageAvailable: state.secureStorageAvailable,
+        storageBackend: state.storageBackend ?? null,
+        storageDescription: state.storageDescription ?? null,
         providerError: null,
         providerMessage: `Saved provider "${info.name}".`
       });

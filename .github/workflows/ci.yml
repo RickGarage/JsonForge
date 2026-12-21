@@ -5,6 +5,7 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -12,7 +13,7 @@ concurrency:
 
 jobs:
   lint-and-typecheck:
-    name: Lint + Typecheck
+    name: Lint + Typecheck + Unit tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -41,3 +42,126 @@ jobs:
           name: web-dist
           path: dist
           retention-days: 7
+
+  linux-package:
+    name: Linux desktop package (deb + AppImage)
+    runs-on: ubuntu-latest
+    needs: lint-and-typecheck
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+
+      - name: Build Linux installers (no publish)
+        run: npm run build:electron -- --linux --x64 --publish never
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify artifacts exist and are non-empty
+        run: |
+          set -euo pipefail
+          ls -la installer/
+          DEB=$(ls installer/JsonForge-*-linux-x64.deb | head -n1)
+          APPIMAGE=$(ls installer/JsonForge-*-linux-x64.AppImage | head -n1)
+          test -s "$DEB"
+          test -s "$APPIMAGE"
+          echo "DEB=$DEB" >> "$GITHUB_ENV"
+          echo "APPIMAGE=$APPIMAGE" >> "$GITHUB_ENV"
+          echo "Found $DEB ($(stat -c%s "$DEB") bytes) and $APPIMAGE ($(stat -c%s "$APPIMAGE") bytes)"
+
+      - name: Verify DEB control metadata
+        run: |
+          set -euo pipefail
+          dpkg-deb -I "$DEB"
+          echo "--- Depends ---"
+          dpkg-deb -f "$DEB" Depends | tr ',' '\n' | sed 's/^ *//'
+          # T64-compatible alternatives must be present for Debian 13 / Ubuntu 24.04,
+          # with the legacy name as a fallback for Debian 12 / Mint 21.
+          dpkg-deb -f "$DEB" Depends | grep -q 'libgtk-3-0t64 | libgtk-3-0'
+          dpkg-deb -f "$DEB" Depends | grep -q 'libatspi2.0-0t64 | libatspi2.0-0'
+          dpkg-deb -f "$DEB" Depends | grep -q 'libasound2t64 | libasound2'
+          # Must not require GNOME or KDE shells.
+          ! dpkg-deb -f "$DEB" Depends | grep -qiE 'gnome-shell|plasma-desktop|kde-plasma-desktop|kf5|kf6'
+          dpkg-deb -c "$DEB" | grep -q 'usr/share/applications/jsonforge.desktop'
+          dpkg-deb -c "$DEB" | grep -q 'usr/bin/jsonforge'
+          dpkg-deb -c "$DEB" | grep -q 'opt/JsonForge/jsonforge'
+
+      - name: Verify .desktop entry and MIME type
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/deb-root && mkdir -p /tmp/deb-root
+          dpkg-deb -x "$DEB" /tmp/deb-root
+          cat /tmp/deb-root/usr/share/applications/jsonforge.desktop
+          grep -q '^Name=JsonForge' /tmp/deb-root/usr/share/applications/jsonforge.desktop
+          grep -q '^Exec=/opt/JsonForge/jsonforge' /tmp/deb-root/usr/share/applications/jsonforge.desktop
+          grep -q '^StartupWMClass=JsonForge' /tmp/deb-root/usr/share/applications/jsonforge.desktop
+          grep -q '^Categories=Development;' /tmp/deb-root/usr/share/applications/jsonforge.desktop
+          grep -q 'application/x-jsonforge-project' /tmp/deb-root/usr/share/applications/jsonforge.desktop
+          grep -q 'jfproject' /tmp/deb-root/usr/share/mime/packages/jsonforge.xml
+          desktop-file-validate /tmp/deb-root/usr/share/applications/jsonforge.desktop || true
+
+      - name: Verify AppImage is executable and runs
+        run: |
+          set -euo pipefail
+          chmod +x "$APPIMAGE"
+          test -x "$APPIMAGE"
+          ./"$APPIMAGE" --appimage-extract >/dev/null
+          test -f squashfs-root/AppRun
+          test -x squashfs-root/AppRun
+          grep -q '^Name=JsonForge' squashfs-root/jsonforge.desktop || grep -q '^Name=JsonForge' squashfs-root/*.desktop
+
+      - name: Smoke-test the packaged application (AppImage)
+        run: |
+          set -euo pipefail
+          chmod +x "$APPIMAGE"
+          # APPIMAGE_EXTRACT_AND_RUN avoids a hard FUSE requirement on CI runners.
+          APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a ./"$APPIMAGE" --smoke-test --no-sandbox 2>&1 | tee /tmp/appimage-smoke.log
+          grep -q 'JF_SMOKE_RESULT {"ok":true' /tmp/appimage-smoke.log
+
+      - name: Smoke-test the packaged application (unpacked DEB)
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/deb-root && mkdir -p /tmp/deb-root
+          dpkg-deb -x "$DEB" /tmp/deb-root
+          chmod +x /tmp/deb-root/opt/JsonForge/jsonforge
+          xvfb-run -a /tmp/deb-root/opt/JsonForge/jsonforge --smoke-test --no-sandbox 2>&1 | tee /tmp/deb-smoke.log
+          grep -q 'JF_SMOKE_RESULT {"ok":true' /tmp/deb-smoke.log
+
+      - name: Verify dependency resolution on target distros
+        run: |
+          set -euo pipefail
+          cat > /tmp/check-install.sh <<'EOF'
+          #!/bin/sh
+          set -eu
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends /deb/JsonForge-*-linux-x64.deb >/tmp/apt.log 2>&1 || {
+            cat /tmp/apt.log
+            exit 1
+          }
+          test -x /opt/JsonForge/jsonforge
+          test -f /usr/share/applications/jsonforge.desktop
+          echo "INSTALL_OK $1"
+          EOF
+          chmod +x /tmp/check-install.sh
+          VARGS="-v $PWD/installer:/deb:ro -v /tmp/check-install.sh:/check-install.sh:ro"
+          for IMAGE in debian:12 debian:13 ubuntu:24.04 linuxmintd/mint22-amd64; do
+            echo "=== $IMAGE ==="
+            docker run --rm $VARGS "$IMAGE" /bin/sh /check-install.sh "$IMAGE"
+          done
+
+      - name: Upload Linux installers
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-installers
+          path: |
+            installer/JsonForge-*-linux-x64.deb
+            installer/JsonForge-*-linux-x64.AppImage
+            installer/latest-linux.yml
+          if-no-files-found: error
+          retention-days: 14

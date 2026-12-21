@@ -168,7 +168,9 @@ describe("AI agent end to end over HTTP", () => {
 
     agent = new AgentService({
       transport: (id, request, signal) => bridge.chat(id, request, signal),
-      registry: tools
+      registry: tools,
+      onTaskStart: (runId, label) => controller.beginTask(runId, label),
+      onTaskEnd: runId => controller.endTask(runId)
     });
     agent.setProvider(providerId);
     receivedRequests.length = 0;
@@ -290,10 +292,21 @@ describe("AI agent end to end over HTTP", () => {
     expect(exportedJson).toContain("slot_27");
     expect(exportedJson).toContain("close_button");
 
-    // Undo the close button add, then the batch of slots: history covers AI edits.
+    // The whole second user request (27 slots + close button) is ONE history
+    // entry: a single undo removes all 28 elements at once.
+    const beforeUndo = history.history().length;
     history.undo();
     expect(project.getRoot().findById(screenId)?.children.some(c => c.name === "close_button")).toBe(false);
-    expect(project.getRoot().findById(screenId)?.children).toHaveLength(27);
+    expect(project.getRoot().findById(screenId)?.children.filter(c => c.name.startsWith("slot_"))).toHaveLength(0);
+    // The first request (screen + background) is a separate undo step.
+    expect(history.history()).toHaveLength(beforeUndo - 1);
+    history.undo();
+    expect(project.getRoot().children).toHaveLength(0);
+    // Redo restores both tasks wholesale.
+    history.redo();
+    history.redo();
+    expect(project.getRoot().children).toHaveLength(2);
+    expect(project.getRoot().findById(screenId)?.children).toHaveLength(28);
 
     // The final answer text was streamed and stored.
     const messages = agent.getSnapshot().session!.messages;

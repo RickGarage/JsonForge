@@ -11,7 +11,7 @@ import { nanoid } from "nanoid";
 import { AgentSession, SessionStore } from "./SessionStore";
 import { buildSystemPrompt } from "./PromptBuilder";
 import { ToolRegistry } from "./tools/ToolRegistry";
-import { ToolResult } from "./tools/types";
+import { ToolDefinition, ToolResult } from "./tools/types";
 import {
   AiChatRequest,
   AiChatRequestMessage,
@@ -44,12 +44,37 @@ export interface AgentPendingApproval {
   id: string;
   name: string;
   args: unknown;
+  /** True when the tool destroys data rather than only editing it. */
+  destructive: boolean;
+  /** Tool description, shown in the approval prompt to explain what it does. */
+  description: string;
+  /** One-line summary of what the call would affect (element ids/names, etc.). */
+  targetSummary?: string;
 }
+
+export type ApprovalPolicy =
+  /** Only tools flagged `destructive` (e.g. delete_element) wait for approval. Default. */
+  | "destructive"
+  /** Every mutating tool waits for approval. */
+  | "all-mutations"
+  /** No approval prompts; destructive tools run immediately. Explicit opt-in only. */
+  | "never";
 
 export interface AgentSettings {
   maxIterations: number;
-  /** Require explicit approval before mutating tools run. */
-  requireConfirmation: boolean;
+  /**
+   * Which tool calls wait for explicit user approval.
+   * - `"destructive"` (default): only destructive tools pause for approval.
+   * - `"all-mutations"`: every tool that changes project state pauses.
+   * - `"never"`: nothing pauses - only for users who explicitly opt out.
+   */
+  approvalPolicy: ApprovalPolicy;
+  /**
+   * Legacy flag kept for compatibility: setting it to `true` selects
+   * `"all-mutations"`, `false` selects `"destructive"` (never silently
+   * disables approval for destructive tools).
+   */
+  requireConfirmation?: boolean;
   /** History entries sent to the model, beyond the system prompt. */
   historyLimit: number;
   temperature?: number;
@@ -73,7 +98,7 @@ export interface AgentSnapshot {
 
 const DEFAULT_SETTINGS: AgentSettings = {
   maxIterations: 24,
-  requireConfirmation: false,
+  approvalPolicy: "destructive",
   historyLimit: 60,
   temperature: 0.2,
   maxTokens: 4096
@@ -85,13 +110,22 @@ const RUN_TIME_LIMIT_MS = 6 * 60 * 1000;
 export interface AgentServiceDeps {
   transport: AgentTransport;
   registry: ToolRegistry;
-  onToolMutationChanged?: () => void;
+  /** Called before the first tool call of a task and after the task ends. */
+  onTaskStart?(runId: string, label: string): void;
+  onTaskEnd?(runId: string): void;
+  /**
+   * Optional resolver that turns a tool call's arguments into a human-readable
+   * description of the affected objects (e.g. element names instead of ids)
+   * for the approval prompt.
+   */
+  describeTarget?(name: string, args: Record<string, unknown>): string | undefined;
 }
 
 export class AgentService {
   private readonly sessions = new SessionStore();
   private readonly transport: AgentTransport;
   private readonly registry: ToolRegistry;
+  private readonly deps: AgentServiceDeps;
   private readonly listeners = new Set<(snap: AgentSnapshot) => void>();
 
   private settings: AgentSettings = { ...DEFAULT_SETTINGS };
@@ -111,6 +145,7 @@ export class AgentService {
     | null = null;
 
   public constructor(deps: AgentServiceDeps) {
+    this.deps = deps;
     this.transport = deps.transport;
     this.registry = deps.registry;
   }
@@ -118,7 +153,14 @@ export class AgentService {
   // ---------------------------------------------------------------- settings / state
 
   public setSettings(patch: Partial<AgentSettings>): void {
-    this.settings = { ...this.settings, ...patch };
+    const next: AgentSettings = { ...this.settings, ...patch };
+    // Legacy `requireConfirmation` maps onto the policy; it can never turn the
+    // default destructive approval off.
+    if (patch.approvalPolicy === undefined && patch.requireConfirmation !== undefined) {
+      next.approvalPolicy = patch.requireConfirmation ? "all-mutations" : "destructive";
+    }
+    delete next.requireConfirmation;
+    this.settings = next;
     this.emit();
   }
 
@@ -247,7 +289,7 @@ export class AgentService {
     this.lastUserText = trimmed;
 
     this.sessions.appendMessage(session.id, { role: "user", content: trimmed, kind: "user" });
-    await this.runLoop(session);
+    await this.runLoop(session, this.newRunId(), trimmed);
   }
 
   /** Retries the last user request after a failure or a stop. */
@@ -258,10 +300,15 @@ export class AgentService {
     const last = session.messages[session.messages.length - 1];
     if (last && last.role === "user") {
       this.error = null;
-      await this.runLoop(session);
+      await this.runLoop(session, this.newRunId(), this.lastUserText);
       return;
     }
     await this.send(this.lastUserText);
+  }
+
+  /** A stable id for one user request; shared by every tool call of the task. */
+  private newRunId(): string {
+    return `run_${nanoid(10)}`;
   }
 
   public canRetry(): boolean {
@@ -270,7 +317,7 @@ export class AgentService {
 
   // ---------------------------------------------------------------- loop
 
-  private async runLoop(session: AgentSession): Promise<void> {
+  private async runLoop(session: AgentSession, runId: string, userText: string): Promise<void> {
     const abort = new AbortController();
     this.runAbort = abort;
     this.status = "running";
@@ -280,6 +327,13 @@ export class AgentService {
 
     const startedAt = Date.now();
     const providerId = this.providerId!;
+    const taskLabel = taskLabelFor(userText);
+    let taskStarted = false;
+    const ensureTaskStarted = (): void => {
+      if (taskStarted) return;
+      taskStarted = true;
+      this.deps.onTaskStart?.(runId, taskLabel);
+    };
 
     try {
       for (let step = 1; step <= this.settings.maxIterations; step++) {
@@ -375,9 +429,10 @@ export class AgentService {
         }
 
         // Run the requested tools in order and feed results back to the model.
+        ensureTaskStarted();
         for (const call of toolCalls) {
           if (abort.signal.aborted) break;
-          const result = await this.executeToolCall(call, abort.signal);
+          const result = await this.executeToolCall(call, runId, taskLabel, abort.signal);
           this.sessions.appendMessage(session.id, {
             role: "tool",
             content: JSON.stringify(result.ok ? { ok: true, result: result.data } : { ok: false, error: result.error }),
@@ -406,12 +461,36 @@ export class AgentService {
       this.statusLine = null;
       this.emit();
     } finally {
+      if (taskStarted) this.deps.onTaskEnd?.(runId);
       if (this.runAbort === abort) this.runAbort = null;
       if (this.status !== "idle") this.status = "idle";
     }
   }
 
-  private async executeToolCall(call: AiToolCall, signal: AbortSignal): Promise<ToolResult> {
+  /**
+   * Decides whether a tool call needs explicit approval under the current
+   * policy. Destructive tools always need it unless the user explicitly set
+   * `approvalPolicy: "never"`.
+   */
+  public needsApproval(definition: ToolDefinition | undefined): boolean {
+    if (!definition) return false;
+    switch (this.settings.approvalPolicy) {
+      case "never":
+        return false;
+      case "all-mutations":
+        return Boolean(definition.mutating || definition.destructive);
+      case "destructive":
+      default:
+        return Boolean(definition.destructive);
+    }
+  }
+
+  private async executeToolCall(
+    call: AiToolCall,
+    runId: string,
+    taskLabel: string,
+    signal: AbortSignal
+  ): Promise<ToolResult> {
     const definition = this.registry.get(call.name);
     const activity: AgentToolActivity = {
       id: call.id,
@@ -429,16 +508,40 @@ export class AgentService {
       this.emit();
     };
 
-    if (this.settings.requireConfirmation && definition?.mutating) {
-      const approved = await this.requestApproval(call);
+    if (!definition) {
+      const result: ToolResult = {
+        ok: false,
+        error: `Unknown tool "${call.name}".`
+      };
+      patch({ status: "error", error: result.error });
+      return result;
+    }
+
+    if (this.needsApproval(definition)) {
+      const argsRecord =
+        call.arguments && typeof call.arguments === "object" && !Array.isArray(call.arguments)
+          ? (call.arguments as Record<string, unknown>)
+          : {};
+      const targetSummary = this.describeTarget(call.name, argsRecord) ?? activity.argsSummary ?? "";
+      const approved = await this.requestApproval(call, definition, targetSummary);
       if (!approved) {
         const result: ToolResult = { ok: false, error: "The user declined this operation." };
         patch({ status: "denied", error: result.error });
         return result;
       }
+      if (signal.aborted) {
+        const result: ToolResult = { ok: false, error: "Request cancelled." };
+        patch({ status: "error", error: result.error });
+        return result;
+      }
     }
 
-    const result = await this.registry.execute(call.name, call.arguments, { runId: activity.id, signal }, call.parseError);
+    const result = await this.registry.execute(
+      call.name,
+      call.arguments,
+      { runId, taskLabel, signal },
+      call.parseError
+    );
     patch({
       status: result.ok ? "ok" : "error",
       summary: this.summarizeResult(call.name, call.arguments, result),
@@ -449,8 +552,35 @@ export class AgentService {
     return result;
   }
 
-  private requestApproval(call: AiToolCall): Promise<boolean> {
-    this.pendingApproval = { id: call.id, name: call.name, args: call.arguments };
+  /** Human-readable summary of what an approval-gated call would touch. */
+  private describeTarget(name: string, args: Record<string, unknown>): string | undefined {
+    try {
+      const described = this.deps.describeTarget?.(name, args);
+      if (described) return described;
+    } catch {
+      /* fall back to the generic args summary */
+    }
+    const ids = Array.isArray(args["elementIds"]) ? args["elementIds"] : Array.isArray(args["elementId"]) ? [args["elementId"]] : null;
+    if (ids && ids.length > 0) {
+      const list = ids.map(id => String(id).slice(0, 12)).join(", ");
+      return ids.length === 1 ? `element ${list}` : `${ids.length} elements: ${list}`;
+    }
+    return undefined;
+  }
+
+  private requestApproval(
+    call: AiToolCall,
+    definition: ToolDefinition,
+    argsSummary: string
+  ): Promise<boolean> {
+    this.pendingApproval = {
+      id: call.id,
+      name: call.name,
+      args: call.arguments,
+      destructive: Boolean(definition.destructive),
+      description: definition.description,
+      targetSummary: argsSummary || undefined
+    };
     this.activities = this.activities.map(item =>
       item.id === call.id ? { ...item, status: "awaiting-approval" } : item
     );
@@ -531,6 +661,14 @@ export function summarizeArguments(args: unknown): string {
     parts.push(`${key}=${text.length > 24 ? text.slice(0, 23) + "…" : text}`);
   }
   return parts.join(" ");
+}
+
+/** Short label for the Undo entry of an agent task. */
+function taskLabelFor(userText: string): string {
+  const clean = userText.replace(/\s+/g, " ").trim();
+  if (!clean) return "AI task";
+  const clipped = clean.length > 48 ? clean.slice(0, 47).trimEnd() + "…" : clean;
+  return `AI: ${clipped}`;
 }
 
 function compact(value: unknown): string {

@@ -1,7 +1,7 @@
 import { app, BrowserWindow, ipcMain, dialog, Menu, shell } from "electron";
 import { fileURLToPath } from "node:url";
 import { dirname, extname, join } from "node:path";
-import { readFile, writeFile, mkdir, readdir, stat, rm } from "node:fs/promises";
+import { readFile, writeFile, mkdir, readdir, stat, rm, access } from "node:fs/promises";
 import { homedir } from "node:os";
 import { DiscordRpcManager, DiscordActivityState } from "./DiscordRpcManager";
 import { AutoUpdaterManager } from "./AutoUpdaterManager";
@@ -10,6 +10,89 @@ import { AiProviderStore } from "./ai/AiProviderStore";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const isDev = !app.isPackaged;
+
+/**
+ * Headless self-test mode (`jsonforge --smoke-test`). Used by CI and by the
+ * Linux packaging verification to prove the packaged app boots, renders the
+ * shell, wires the preload bridge and initialises AI provider storage.
+ * Prints one line `JF_SMOKE_RESULT {...}` and exits 0 (pass) or 1 (fail).
+ */
+const SMOKE_MODE = process.argv.includes("--smoke-test");
+
+interface SmokeCheck {
+  name: string;
+  ok: boolean;
+  detail?: string;
+}
+
+class SmokeRunner {
+  public async run(window: BrowserWindow, aiStore: AiProviderStore): Promise<number> {
+    const checks: SmokeCheck[] = [];
+    const add = (name: string, ok: boolean, detail?: string): void => {
+      checks.push({ name, ok, detail });
+    };
+
+    try {
+      add("platform", true, `${process.platform}/${process.arch}`);
+      add("packaged", app.isPackaged, app.isPackaged ? app.getVersion() : "dev");
+      add("electron-version", true, process.versions.electron);
+
+      // Preload bridge is exposed in the renderer.
+      const bridge = (await window.webContents.executeJavaScript(
+        `JSON.stringify({ hasBridge: Boolean(window.jsonforge), ai: typeof window.jsonforge?.ai?.getState === "function", fs: typeof window.jsonforge?.fs?.readFile === "function" })`
+      )) as string;
+      const bridgeInfo = JSON.parse(bridge) as { hasBridge: boolean; ai: boolean; fs: boolean };
+      add("preload-bridge", bridgeInfo.hasBridge && bridgeInfo.ai, bridge);
+
+      // The React app rendered its shell.
+      const dom = (await window.webContents.executeJavaScript(
+        `JSON.stringify({ app: Boolean(document.querySelector(".jf-app")), menubar: Boolean(document.querySelector(".jf-menubar")), text: (document.body.innerText || "").slice(0, 200) })`
+      )) as string;
+      const domInfo = JSON.parse(dom) as { app: boolean; menubar: boolean; text: string };
+      add("renderer-shell", domInfo.app, domInfo.text.slice(0, 60));
+      add("renderer-menubar", domInfo.menubar || /JsonForge|File|Edit/i.test(domInfo.text), domInfo.text.slice(0, 60));
+
+      // The AI bridge answers IPC and never returns the API key.
+      const state = aiStore.state();
+      add("ai-store-state", typeof state.credentialStorage === "string", `${state.credentialStorage}/${state.storageBackend}`);
+
+      const saved = await aiStore.save({
+        name: "smoke",
+        baseUrl: "http://127.0.0.1:1/v1",
+        model: "smoke-model",
+        apiKey: "smoke-secret-key"
+      });
+      const serialized = JSON.stringify(saved);
+      add("ai-key-not-in-info", saved.hasApiKey && !serialized.includes("smoke-secret-key"), `secure=${saved.secure}`);
+      add("ai-key-readable-main", aiStore.get(saved.id)?.apiKey === "smoke-secret-key");
+      await aiStore.remove(saved.id);
+
+      // Bundled icons exist next to the app resources.
+      const iconFile = join(process.resourcesPath ?? __dirname, "icons", "png", "512x512.png");
+      let iconOk = false;
+      try {
+        await access(iconFile);
+        iconOk = true;
+      } catch {
+        iconOk = false;
+      }
+      add("icon-resource", iconOk, iconFile);
+
+      // Renderer IPC round-trip through the real preload API.
+      const ipcResult = (await window.webContents.executeJavaScript(
+        `window.jsonforge.ai.getState().then(s => JSON.stringify({ ok: true, storage: s.credentialStorage })).catch(e => JSON.stringify({ ok: false, error: String(e) }))`
+      )) as string;
+      const ipc = JSON.parse(ipcResult) as { ok: boolean; storage?: string; error?: string };
+      add("ai-ipc-roundtrip", ipc.ok, ipc.storage ?? ipc.error);
+    } catch (error) {
+      add("smoke-exception", false, error instanceof Error ? error.message : String(error));
+    }
+
+    const ok = checks.every(check => check.ok);
+    console.log(`JF_SMOKE_RESULT ${JSON.stringify({ ok, checks })}`);
+    return ok ? 0 : 1;
+  }
+}
 
 class PendingOpenQueue {
   private path: string | null = null;
@@ -313,6 +396,31 @@ class JsonForgeApp {
     const gotLock = app.requestSingleInstanceLock();
     if (!gotLock) {
       app.quit();
+      return;
+    }
+
+    if (SMOKE_MODE) {
+      // Headless self-test: boot the real window, run the checks, exit with
+      // the result code. No updater, Discord RPC or menu needed.
+      app.whenReady().then(async () => {
+        try {
+          this.aiBridge.register();
+          const window = this.windowManager.create();
+          await new Promise<void>(resolve => {
+            if (!window.webContents.isLoading()) return resolve();
+            window.webContents.once("did-finish-load", () => resolve());
+          });
+          // Give React a moment to paint the shell.
+          await new Promise(resolve => setTimeout(resolve, 1200));
+          const code = await new SmokeRunner().run(window, this.aiStore);
+          app.exit(code);
+        } catch (error) {
+          console.log(
+            `JF_SMOKE_RESULT ${JSON.stringify({ ok: false, checks: [{ name: "smoke-boot", ok: false, detail: error instanceof Error ? error.message : String(error) }] })}`
+          );
+          app.exit(1);
+        }
+      });
       return;
     }
 
