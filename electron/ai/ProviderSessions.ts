@@ -28,18 +28,19 @@
  * to go through the proxy (local AI endpoints included) - so the rules
  * carry `<-loopback>` to remove the implicit bypass.
  *
- * Credentials: for HTTP/HTTPS proxies the (main-process-only) credentials
- * are embedded in the proxy rules handed to Chromium AND answered through
- * Electron's app-level `login` handler, matched by proxy host:port against
- * the pool's per-provider entries. (Electron fires `login` on `app` only -
- * Session has no such event - and in practice it does not service
- * main-process `session.fetch()` auth challenges, which is why the rules
- * carry the credentials; the login handler remains as a second path for
- * browser-originated requests and as a fallback.) Isolation: if two
- * providers point at the same proxy endpoint with DIFFERENT credentials,
- * the later configuration is rejected with a clear error instead of
- * letting Chromium mix the challenges up - no credential ever crosses
- * between providers. Chromium's SOCKS4/SOCKS5
+ * Credentials: Chromium cannot authenticate `session.fetch()` requests
+ * to an HTTP(S) proxy - credentials in proxy rules are rejected and
+ * Electron's app-level `login` event does not service main-process fetch
+ * challenges (both verified empirically; see HttpProxyBridge). So for
+ * HTTP/HTTPS proxies WITH credentials the pool runs a tiny loopback
+ * auth-terminating bridge (see HttpProxyBridge.ts) and points Chromium
+ * at it; the bridge injects Proxy-Authorization towards the real
+ * upstream. The app-level `login` handler is still attached as a
+ * fallback for browser-originated requests, matched by host:port.
+ * Isolation: if two providers point at the same proxy endpoint with
+ * DIFFERENT credentials, the later configuration is rejected with a
+ * clear error instead of letting bridges/challenges mix the secrets up -
+ * no credential ever crosses between providers. Chromium's SOCKS4/SOCKS5
  * stack is unauthenticated - authenticated SOCKS URLs are rejected up
  * front (see `assertProxySupportedByPlatform`) rather than silently
  * downgraded. Nothing credential-bearing is logged.
@@ -49,6 +50,8 @@ import type { Session } from "electron";
 import { parseProxyUrl, redactProxyUrl, assertProxySupportedByPlatform, rebuildProxyUrl, AiProviderError } from "../../src/core/ai/types";
 import type { AiProviderConfig, ParsedProxyUrl } from "../../src/core/ai/types";
 import type { ProviderFetch } from "../../src/core/ai/AiProviderClient";
+import { startHttpAuthBridge } from "./HttpProxyBridge";
+import type { HttpAuthBridge } from "./HttpProxyBridge";
 
 interface ProxyCredentials {
   host: string;
@@ -60,7 +63,7 @@ interface ProxyCredentials {
 interface ProxyTarget {
   /** Full normalised URL incl. credentials ("" = explicit direct). */
   signature: string;
-  /** Chromium proxy rules (userinfo only for HTTP/HTTPS auth, main-process only). */
+  /** Chromium proxy rules for the upstream endpoint (no userinfo). */
   rules: string;
   /** Redacted URL for error messages. */
   redacted?: string;
@@ -78,6 +81,10 @@ interface SessionEntry {
   fetchFn?: ProviderFetch;
   /** Credentials for THIS session's proxy only. */
   credentials: ProxyCredentials | null;
+  /** Loopback HTTP-auth bridge for this entry (HTTP(S) credentialed proxies). */
+  bridge?: HttpAuthBridge;
+  /** Identifies the upstream the current bridge was started for. */
+  bridgeKey?: string;
 }
 
 /**
@@ -124,13 +131,9 @@ export function describeProxyConfig(config: AiProviderConfig): ProxyTarget {
   const parsed: ParsedProxyUrl = parseProxyUrl(raw);
   const credentials = proxyCredentialsOf(config);
   const bare = `${parsed.mode}://${parsed.host}:${parsed.port}`;
-  const rules =
-    credentials && (parsed.mode === "http" || parsed.mode === "https")
-      ? `${parsed.mode}://${encodeURIComponent(credentials.username ?? "")}:${encodeURIComponent(credentials.password ?? "")}@${parsed.host}:${parsed.port}`
-      : bare;
   return {
     signature: rebuildProxyUrl(parsed),
-    rules,
+    rules: bare,
     redacted: redactProxyUrl(raw),
     credentials
   };
@@ -189,6 +192,10 @@ export class ProviderSessionPool {
     entry.credentials = null;
     entry.fetchFn = undefined;
     entry.appliedSignature = undefined;
+    const bridge = entry.bridge;
+    entry.bridge = undefined;
+    entry.bridgeKey = undefined;
+    if (bridge) void bridge.close().catch(() => undefined);
     try {
       entry.ses.closeAllConnections();
     } catch {
@@ -200,6 +207,10 @@ export class ProviderSessionPool {
     for (const entry of this.sessions.values()) {
       entry.credentials = null;
       entry.fetchFn = undefined;
+      const bridge = entry.bridge;
+      entry.bridge = undefined;
+      entry.bridgeKey = undefined;
+      if (bridge) void bridge.close().catch(() => undefined);
       try {
         entry.ses.closeAllConnections();
       } catch {
@@ -278,11 +289,50 @@ export class ProviderSessionPool {
     // not be reused.
     entry.fetchFn = undefined;
     entry.credentials = target.credentials;
+
+    // Credentialed HTTP(S) proxy: Chromium gets loopback bridge rules and
+    // the bridge injects Proxy-Authorization upstream (see header).
+    let rules = target.rules;
+    if (target.credentials) {
+      const creds = target.credentials;
+      const bridgeKey = `${creds.host}:${creds.port}|${creds.username ?? ""}|${creds.password ?? ""}`;
+      if (entry.bridge && entry.bridgeKey === bridgeKey) {
+        rules = entry.bridge.proxyUrl;
+      } else {
+        if (entry.bridge) {
+          await entry.bridge.close().catch(() => undefined);
+          entry.bridge = undefined;
+          entry.bridgeKey = undefined;
+        }
+        let bridge: HttpAuthBridge;
+        try {
+          bridge = await startHttpAuthBridge({
+            host: creds.host,
+            port: creds.port,
+            username: creds.username,
+            password: creds.password
+          });
+        } catch (error) {
+          entry.appliedSignature = undefined;
+          const detail = scrub(error instanceof Error ? error.message : String(error), creds.password);
+          throw new AiProviderError(
+            "config",
+            `Could not start the local proxy bridge for ${target.redacted ?? ""} (provider "${config.name}"): ${detail}. No request was sent.`
+          );
+        }
+        entry.bridge = bridge;
+        entry.bridgeKey = bridgeKey;
+        rules = bridge.proxyUrl;
+      }
+    } else if (entry.bridge) {
+      await entry.bridge.close().catch(() => undefined);
+      entry.bridge = undefined;
+      entry.bridgeKey = undefined;
+    }
+
     try {
       await entry.ses.setProxy(
-        target.rules === "direct://"
-          ? { proxyRules: target.rules }
-          : { proxyRules: target.rules, proxyBypassRules: PROXY_BYPASS_RULES }
+        rules === "direct://" ? { proxyRules: rules } : { proxyRules: rules, proxyBypassRules: PROXY_BYPASS_RULES }
       );
     } catch (error) {
       entry.appliedSignature = undefined;

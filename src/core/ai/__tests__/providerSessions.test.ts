@@ -162,12 +162,18 @@ describe("ProviderSessionPool async configuration", () => {
     expect(ses.fetchCalls).toHaveLength(0);
   });
 
-  it("embeds HTTP proxy credentials (URL-encoded) in the rules; SOCKS rules never carry userinfo", async () => {
+  it("routes credentialed HTTP proxies via a loopback bridge rule (no userinfo/password in Chromium rules)", async () => {
     const sesHttp = new FakeSession("ai-provider-p1");
     fakeElectron.byPartition.set("ai-provider-p1", sesHttp);
     const pool = new ProviderSessionPool();
     await pool.getFetch(cfg("p1", "http://alice:p%40ss@proxy.local:8080"));
-    expect(sesHttp.setProxyCalls).toEqual([{ proxyRules: "http://alice:p%40ss@proxy.local:8080", proxyBypassRules: "<-loopback>" }]);
+    expect(sesHttp.setProxyCalls).toHaveLength(1);
+    const rules = sesHttp.setProxyCalls[0].proxyRules ?? "";
+    expect(rules).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    expect(rules).not.toContain("alice");
+    expect(rules).not.toContain("p%40ss");
+    expect(sesHttp.setProxyCalls[0].proxyBypassRules).toBe("<-loopback>");
+    pool.dispose();
   });
 
   it("explicit direct mode configures direct:// (and only then)", async () => {
