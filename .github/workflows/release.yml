@@ -10,8 +10,28 @@ permissions:
   contents: write
 
 jobs:
+  # Gate: nothing is packaged or published unless lint, typecheck, the full
+  # test suite and the web build pass on the exact commit being released.
+  verify:
+    name: Verify (lint, tests, web build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Lint + typecheck
+        run: npm run lint
+      - name: Unit + integration tests
+        run: npm test
+      - name: Web build
+        run: npm run build
+
   build:
     name: Build (${{ matrix.os }})
+    needs: verify
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -45,12 +65,36 @@ jobs:
           # electron-builder would otherwise try to sign and to publish.
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify artifacts exist and are non-empty
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=( ${{ matrix.artifacts }} )
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::No artifacts matched the expected patterns."
+            exit 1
+          fi
+          for f in "${files[@]}"; do
+            if [ ! -s "$f" ]; then
+              echo "::error::Artifact is empty: $f"
+              exit 1
+            fi
+            echo "OK: $f ($(stat -c%s "$f" 2>/dev/null || stat -f%z "$f") bytes)"
+          done
+      # Linux only: verify DEB metadata, Debian dependency compatibility
+      # (incl. the t64 alternatives) and run the packaged-app smoke tests.
+      - name: Verify Linux installers (metadata, deps, smoke tests)
+        if: matrix.os == 'ubuntu-latest'
+        run: bash scripts/verify-linux-package.sh installer
       - uses: actions/upload-artifact@v7
         with:
           name: installers-${{ matrix.os }}
           path: ${{ matrix.artifacts }}
           if-no-files-found: error
 
+  # Only runs when every platform build above succeeded (needs: build with
+  # fail-fast: false still blocks the release if any matrix job failed).
   release:
     name: Publish release
     needs: build
@@ -65,10 +109,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           ls -R dist-artifacts
           # The release may not exist yet when the tag is pushed on its own.
           gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1 \
             || gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" \
-                 --title "JsonForge ${GITHUB_REF_NAME}" --generate-notes
+                 --title "JsonForge ${GITHUB_REF_NAME#v}" --generate-notes
           gh release upload "${GITHUB_REF_NAME}" dist-artifacts/* \
             --repo "${GITHUB_REPOSITORY}" --clobber

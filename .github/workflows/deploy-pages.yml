@@ -53,6 +53,15 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
+      # Configures the Pages environment (build type "GitHub Actions").
+      # NOTE: `enablement: true` is intentionally NOT set - it requires a
+      # token with `pages: write` that is not the default GITHUB_TOKEN
+      # (a PAT or GitHub App token). Pages must be enabled once in
+      # Repository Settings -> Pages -> Build and deployment -> Source ->
+      # GitHub Actions; after that this step is a no-op and deployment works.
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5

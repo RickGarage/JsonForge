@@ -6,6 +6,8 @@ All notable changes to this project are documented here. Format based on
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-21
+
 ### Added
 
 * **AI Agent panel**. A dockable assistant (default layout right column, also
@@ -32,6 +34,43 @@ All notable changes to this project are documented here. Format based on
   parsing, tool schema validation, controller mutations/undo, agent run loop
   and cancellation, credential bridge, main-process encrypted store and an
   end-to-end run against a real local OpenAI-compatible SSE server.
+
+* **Per-task Undo/Redo grouping**. One user request to the AI agent is one
+  stable run id and one composite history transaction: every tool call made
+  while answering it (across all model iterations) is recorded into the same
+  transaction, so one Undo reverts the whole task and one Redo restores it.
+  Independent requests and manual edits stay separate undo steps.
+* **Destructive approval policy**. The agent asks for confirmation before
+  destructive tools (e.g. `delete_element`) run. The policy is configurable
+  (`destructive` default, `all-mutations`, or `never` for explicit opt-out),
+  persisted per user, and shown in the agent panel and AI settings with
+  human-readable target summaries (element names instead of opaque ids).
+* **Linux `safeStorage` backend detection**. The credential store now reports
+  the actual OS keychain backend (`gnome_libsecret`, `kwallet*`, ...). When
+  no secure backend is available (`basic_text` or unavailable), keys stay in
+  memory for the session only and the UI says so.
+* **Packaged-app smoke test** (`--smoke-test`). The packaged app can boot
+  headless, verify the preload bridge, AI store and icons, and drive a full
+  AI agent task against a mock OpenAI-compatible server - streamed tool
+  calls over IPC, project mutations, and per-task undo/redo - printing a
+  machine-readable `JF_SMOKE_RESULT` line. CI runs it under xvfb against
+  both the AppImage and the DEB payload.
+* Linux CI now builds real installers (DEB + AppImage) and verifies them:
+  DEB control metadata, desktop entry, AppImage extraction, packaged-app
+  smoke tests, and dependency resolution on Debian 12, Debian 13,
+  Ubuntu 24.04 and Linux Mint 22.
+
+### Fixed
+
+* Debian dependency compatibility across the t64 transition. The DEB now
+  depends on `libgtk-3-0t64 | libgtk-3-0`, `libatspi2.0-0t64 | libatspi2.0-0`
+  and `libasound2t64 | libasound2`, so the package installs on both Debian
+  bookworm (old names) and trixie (t64 names). No GNOME or KDE requirement.
+* CI and release workflows run on Node 22 (the vitest 5 / jsdom 31 toolchain
+  requires Node >= 22.22); `engines` in `package.json` now says so.
+* GitHub Pages workflow: added the `actions/configure-pages` setup step so
+  deployment uses the "GitHub Actions" build type once Pages is enabled in
+  the repository settings.
 
 ## [0.2.1] - 2026-08-27
 
@@ -173,7 +212,8 @@ All notable changes to this project are documented here. Format based on
   button, input_panel, toggle, custom), per-element property schema,
   bindings, undo/redo, JSON UI import/export, presets, Electron + web build.
 
-[Unreleased]: https://github.com/RickGarage/JsonForge/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/RickGarage/JsonForge/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/RickGarage/JsonForge/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/RickGarage/JsonForge/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/RickGarage/JsonForge/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/RickGarage/JsonForge/compare/v0.1.0...v0.1.1

@@ -1,4 +1,5 @@
 import { ModalShell } from "./ModalShell";
+import { version as APP_VERSION } from "../../../package.json";
 
 interface Props {
   open: boolean;
@@ -14,6 +15,7 @@ export function AboutModal({ open, onClose }: Props) {
           Visual JSON UI editor for Minecraft: Bedrock Edition.
         </p>
         <ul>
+          <li>Version {APP_VERSION}</li>
           <li>10 element types (panel, stack, collection, scrolling, image, label, button, input, toggle, custom)</li>
           <li>Made by JsonForge Developer Team</li>
           <li>github.com/RickGarage/JsonForge</li>

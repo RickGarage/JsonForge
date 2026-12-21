@@ -21,12 +21,11 @@ import { JsonUiImporter } from "../../core/io/JsonUiImporter";
 import { JfProjectFormat } from "../../core/io/JfProjectFormat";
 import { ElementNode } from "../../core/element/ElementNode";
 import { nanoid } from "nanoid";
+import { version as APP_VERSION } from "../../../package.json";
 
 interface Props {
   onEnter(): void;
 }
-
-const APP_VERSION = "0.1.1";
 
 interface RecentEntry {
   id: string;
