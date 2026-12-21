@@ -56,9 +56,14 @@ canvas control) on top of the existing element tools.
   config change, provider isolation, dead-proxy = zero direct requests).
   Chromium's SOCKS stack is unauthenticated, so authenticated SOCKS URLs are
   rejected with a clear message instead of being silently downgraded; HTTP/
-  HTTPS proxy credentials are answered by Electron's `login` handler with
+  HTTPS proxy credentials are handled by a per-provider loopback auth
+  bridge in the main process (Chromium cannot authenticate main-process
+  `session.fetch()` requests - credentials in proxy rules are rejected
+  and Electron's `login` event does not answer those challenges), with
   per-provider conflict detection (two providers sharing an endpoint with
   different credentials are refused rather than risking mixed-up secrets).
+  Explicitly configured proxies also carry loopback targets
+  (`<-loopback>` removes Chromium's implicit loopback bypass).
   Proxy passwords are encrypted with `safeStorage` like API keys and never
   shown unredacted. A failed proxy produces a clear error - never a silent
   direct fallback. The web build cannot route through a proxy (the browser
@@ -73,7 +78,7 @@ canvas control) on top of the existing element tools.
   Windows, macOS) via the main process; clicking one foregrounds JsonForge and
   opens the related conversation/task. The web build falls back to browser
   notifications or silently to the in-app center.
-* Tests: 198 tests (up from 127) including generic injectable-transport
+* Tests: 203 tests (up from 127) including generic injectable-transport
   SOCKS5 tests (a Node test double, clearly labelled as not the Electron
   stack), Electron session-pool unit tests with a mocked session, and
   packaged-app smoke checks that drive the real Chromium SOCKS5/HTTP-proxy
