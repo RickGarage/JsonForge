@@ -24,7 +24,15 @@ import { PropertySchema } from "../property/PropertySchema";
 import { JsonUiExporter } from "../io/JsonUiExporter";
 import { JfProjectFormat } from "../io/JfProjectFormat";
 import { ProjectSerializer } from "../io/ProjectSerializer";
-import { ProjectTemplates, TemplateId } from "../services/templates/ProjectTemplates";
+import { ProjectTemplates, TemplateId, TemplateRegistry } from "../services/templates/ProjectTemplates";
+import { PersistenceService } from "../services/PersistenceService";
+import { PresetService } from "../services/PresetService";
+import { WorldInstallService } from "../services/WorldInstallService";
+import { JsonUiImporter } from "../io/JsonUiImporter";
+import { NotificationService } from "../notifications/NotificationService";
+import { useEditorStore } from "../../state/editorStore";
+import { alignEntries, AlignMode } from "../../ui/canvas/alignment";
+import { version as APP_VERSION } from "../../../package.json";
 import { useProjectStore } from "../../state/projectStore";
 import { isAnchorName, isHexColor, validateAgainstSchema } from "./tools/types";
 
@@ -39,6 +47,13 @@ export interface ProjectControllerDeps {
 const defaultDeps: ProjectControllerDeps = {
   notify: () => useProjectStore.getState().refreshFromServices()
 };
+
+function base64ToBytes(base64: string): Uint8Array {
+  if (typeof atob === "function") {
+    return Uint8Array.from(atob(base64), char => char.charCodeAt(0));
+  }
+  return new Uint8Array(Buffer.from(base64, "base64"));
+}
 
 export interface PropertyChange {
   key: string;
@@ -65,6 +80,13 @@ export class ProjectController {
   private readonly deps: ProjectControllerDeps;
   /** Run id of the agent task currently executing (set by `withTask`). */
   private currentRunId: string | null = null;
+  /** Optional provider of registered tool names for `get_app_capabilities`. */
+  private toolNamesProvider: (() => string[]) | null = null;
+
+  /** Wired by the agent store so capability discovery reports real tools. */
+  public setToolNamesProvider(provider: (() => string[]) | null): void {
+    this.toolNamesProvider = provider;
+  }
 
   public constructor(deps: ProjectControllerDeps = defaultDeps) {
     this.deps = deps;
@@ -196,7 +218,14 @@ export class ProjectController {
   // ---------------------------------------------------------------- project
 
   public getProjectState(): unknown {
-    const project = this.requireProject();
+    const project = this.project();
+    if (!project.hasProject()) {
+      return {
+        hasProject: false,
+        templates: TemplateRegistry.ids(),
+        hint: "No project is open. Use create_project (pick a template with list_project_templates), open_recent_project, or an import tool."
+      };
+    }
     const meta = project.getMeta();
     const root = project.getRoot();
     const selection = this.selection();
@@ -242,7 +271,7 @@ export class ProjectController {
     return { maxDepth, tree };
   }
 
-  public createProject(name: string, namespace: string, template: TemplateId = "blank"): unknown {
+  public createProject(name: string, namespace: string, template: TemplateId | string = "blank"): unknown {
     const cleanName = name.trim();
     if (!cleanName) throw new Error("Project name cannot be empty.");
     const cleanNs = namespace.trim() || "custom_namespace";
@@ -250,7 +279,8 @@ export class ProjectController {
     if (project.hasProject()) {
       throw new Error("A project is already open. Close it first before creating another one.");
     }
-    const { root } = ProjectTemplates.build(template === "server_form" ? "server_form" : "blank");
+    const info = TemplateRegistry.require(String(template));
+    const { root } = ProjectTemplates.build(info.id);
     const meta = {
       id: nanoid(12),
       name: cleanName,
@@ -265,7 +295,17 @@ export class ProjectController {
     this.history().clear({ keepTransaction: true });
     this.selection().clear();
     this.deps.notify();
-    return { created: true, id: meta.id, name: meta.name, namespace: meta.namespace, template, rootId: root.id };
+    return {
+      created: true,
+      id: meta.id,
+      name: meta.name,
+      namespace: meta.namespace,
+      template: info.id,
+      templateTitle: info.title,
+      screenTarget: info.screenTarget ?? null,
+      rootId: root.id,
+      elementCount: this.countNodes(root)
+    };
   }
 
   public renameProject(name: string): unknown {
@@ -935,6 +975,574 @@ export class ProjectController {
     const project = this.requireProject();
     const snapshot: ProjectSnapshot = project.snapshot();
     return ProjectSerializer.toJson(snapshot);
+  }
+
+
+  // ---------------------------------------------------------- capabilities
+
+  /**
+   * Runtime capability discovery for the agent: whatever the installed app
+   * actually offers right now (element types from the registry, templates
+   * from the shared registry, presets/textures/bindings from their services,
+   * registered tool names when wired). Sections can be requested
+   * individually to keep payloads small.
+   */
+  public getAppCapabilities(section = "all"): unknown {
+    const wanted = (name: string) => section === "all" || section === name;
+    const out: Record<string, unknown> = {
+      application: {
+        name: "JsonForge",
+        version: APP_VERSION,
+        description: "Visual editor for Minecraft Bedrock JSON UI with an autonomous AI agent."
+      }
+    };
+    if (wanted("tools")) {
+      out["tools"] = this.toolNamesProvider ? this.toolNamesProvider() : [];
+    }
+    if (wanted("elements")) {
+      out["elementTypes"] = this.getElementTypes();
+    }
+    if (wanted("templates")) {
+      out["templates"] = TemplateRegistry.summaries();
+    }
+    if (wanted("presets")) {
+      out["presets"] = this.listPresets();
+    }
+    if (wanted("textures")) {
+      const textures = this.getAvailableTextures() as Array<Record<string, unknown>>;
+      out["textures"] = {
+        count: textures.length,
+        names: textures.slice(0, 100).map(t => t["name"]),
+        truncated: textures.length > 100
+      };
+    }
+    if (wanted("bindings")) {
+      out["bindings"] = {
+        types: ["global", "view", "collection", "collection_details", "none"],
+        hint: "Use get_element_bindings / set_element_bindings on an element."
+      };
+    }
+    if (wanted("exports")) {
+      out["exports"] = [
+        { format: "json-ui", tool: "export_project_to_file", description: "Minecraft Bedrock JSON UI (.json)" },
+        { format: "jfproject", tool: "export_project_to_file", description: "JsonForge bundle (.jfproject)" },
+        { format: "mcaddon", tool: "export_project_to_file", description: "Addon archive (.mcaddon) via build_addon" },
+        { format: "mcpack", tool: "export_project_to_file", description: "Single pack (.mcpack) via build_addon" }
+      ];
+      out["imports"] = [
+        { format: "json-ui", tool: "import_json_ui", description: "JSON UI file picked by the user" },
+        { format: "jfproject", tool: "import_jfproject", description: ".jfproject bundle picked by the user" }
+      ];
+    }
+    const project = this.project();
+    out["project"] = {
+      open: project.hasProject(),
+      name: project.hasProject() ? project.getMeta().name : null,
+      dirty: project.hasProject() ? project.isDirty() : false
+    };
+    return out;
+  }
+
+  public listProjectTemplates(): unknown {
+    return { templates: TemplateRegistry.summaries() };
+  }
+
+  // ------------------------------------------------------- project lifecycle
+
+  public async listRecentProjects(limit = 20): Promise<unknown> {
+    if (!this.hasService(PersistenceService.NAME)) return { projects: [] };
+    const persistence = Container.resolve<PersistenceService>(PersistenceService.NAME);
+    const rows = await persistence.listProjects();
+    const projects = rows
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, Math.max(1, Math.min(limit, 100)))
+      .map(row => ({ id: row.id, name: row.name, updatedAt: new Date(row.updatedAt).toISOString() }));
+    return { projects };
+  }
+
+  public async openRecentProject(projectId: string): Promise<unknown> {
+    if (!this.hasService(PersistenceService.NAME)) {
+      throw new Error("Project storage is unavailable in this environment.");
+    }
+    const persistence = Container.resolve<PersistenceService>(PersistenceService.NAME);
+    const row = await persistence.getProject(projectId);
+    if (!row) throw new Error(`No saved project with id "${projectId}". Use list_recent_projects to see what exists.`);
+    const snapshot = row.data as ProjectSnapshot;
+    this.project().load(snapshot);
+    this.history().clear({ keepTransaction: true });
+    this.selection().clear();
+    this.deps.notify();
+    const meta = this.project().getMeta();
+    return { opened: true, id: meta.id, name: meta.name, namespace: meta.namespace, elementCount: this.countNodes(this.project().getRoot()) };
+  }
+
+  public async saveProject(): Promise<unknown> {
+    const project = this.requireProject();
+    if (!this.hasService(PersistenceService.NAME)) {
+      throw new Error("Project storage is unavailable in this environment.");
+    }
+    const snapshot = project.snapshot();
+    const persistence = Container.resolve<PersistenceService>(PersistenceService.NAME);
+    await persistence.putProject(snapshot.meta.id, snapshot.meta.name, snapshot);
+    project.markClean();
+    return { saved: true, id: snapshot.meta.id, name: snapshot.meta.name, updatedAt: new Date(snapshot.meta.updatedAt).toISOString() };
+  }
+
+  public closeProject(): unknown {
+    const project = this.project();
+    if (!project.hasProject()) return { closed: false, reason: "No project is open." };
+    const name = project.getMeta().name;
+    project.close();
+    this.history().clear({ keepTransaction: true });
+    this.selection().clear();
+    this.deps.notify();
+    return { closed: true, name };
+  }
+
+  // ---------------------------------------------------------------- presets
+
+  public listPresets(): unknown {
+    if (!this.hasService(PresetService.NAME)) return { presets: [] };
+    const service = Container.resolve<PresetService>(PresetService.NAME);
+    return {
+      presets: service.list().map(preset => ({
+        id: preset.id,
+        label: preset.label,
+        description: preset.description ?? null
+      }))
+    };
+  }
+
+  public applyPreset(presetId: string, parentId?: string): unknown {
+    if (!this.hasService(PresetService.NAME)) throw new Error("The preset library is unavailable in this environment.");
+    const service = Container.resolve<PresetService>(PresetService.NAME);
+    const preset = service.get(presetId);
+    if (!preset) {
+      const available = service.list().map(p => p.id).join(", ");
+      throw new Error(`Unknown preset "${presetId}". Available presets: ${available}.`);
+    }
+    const project = this.requireProject();
+    const root = project.getRoot();
+    const parent = parentId ? this.requireNode(parentId) : root;
+    const node = preset.factory();
+    node.name = this.uniqueSiblingName(parent, node.name);
+    const index = parent.children.length;
+    this.commit({
+      label: `Apply Preset ${preset.label}`,
+      apply: () => {
+        parent.addChild(node, index);
+        project.markDirty();
+      },
+      revert: () => {
+        parent.removeChild(node);
+        project.markDirty();
+      }
+    });
+    return { applied: true, presetId, presetLabel: preset.label, id: node.id, name: node.name, typeId: node.typeId, elementCount: this.countNodes(node) };
+  }
+
+  // ---------------------------------------------------------------- bindings
+
+  private bindingsService(): BindingService | null {
+    return this.hasService(BindingService.NAME)
+      ? Container.resolve<BindingService>(BindingService.NAME)
+      : null;
+  }
+
+  private validateBindings(input: unknown): BindingDescriptor[] {
+    if (!Array.isArray(input)) throw new Error("bindings must be an array.");
+    const types = ["global", "view", "collection", "collection_details", "none"];
+    return input.map((raw, index) => {
+      if (!raw || typeof raw !== "object") throw new Error(`bindings[${index}] must be an object.`);
+      const b = raw as Record<string, unknown>;
+      const name = typeof b["binding_name"] === "string" ? (b["binding_name"] as string).trim() : "";
+      if (!name) throw new Error(`bindings[${index}] requires a non-empty binding_name.`);
+      const type = b["binding_type"];
+      if (type !== undefined && !types.includes(String(type))) {
+        throw new Error(`bindings[${index}].binding_type must be one of: ${types.join(", ")}.`);
+      }
+      const str = (key: string): string | undefined =>
+        typeof b[key] === "string" && (b[key] as string).length > 0 ? (b[key] as string) : undefined;
+      return {
+        id: typeof b["id"] === "string" ? (b["id"] as string) : nanoid(8),
+        binding_name: name,
+        binding_type: type as BindingDescriptor["binding_type"],
+        source_property_name: str("source_property_name"),
+        target_property_name: str("target_property_name"),
+        source_control_name: str("source_control_name"),
+        binding_collection_name: str("binding_collection_name")
+      };
+    });
+  }
+
+  public getElementBindings(elementId: string): unknown {
+    this.requireNode(elementId);
+    const service = this.bindingsService();
+    return { elementId, bindings: service ? service.get(elementId) : [], types: ["global", "view", "collection", "collection_details", "none"] };
+  }
+
+  public setElementBindings(elementId: string, bindings: unknown): unknown {
+    const node = this.requireNode(elementId);
+    const service = this.bindingsService();
+    if (!service) throw new Error("The binding service is unavailable in this environment.");
+    const next = this.validateBindings(bindings);
+    const prev = service.get(elementId).map(b => ({ ...b }));
+    this.commit({
+      label: `Bindings of ${node.name}`,
+      apply: () => service.set(elementId, next),
+      revert: () => service.set(elementId, prev)
+    });
+    return { elementId, bindings: next };
+  }
+
+  public clearElementBindings(elementId: string): unknown {
+    const node = this.requireNode(elementId);
+    const service = this.bindingsService();
+    if (!service) throw new Error("The binding service is unavailable in this environment.");
+    const prev = service.get(elementId).map(b => ({ ...b }));
+    this.commit({
+      label: `Clear bindings of ${node.name}`,
+      apply: () => service.clear(elementId),
+      revert: () => service.set(elementId, prev)
+    });
+    return { elementId, cleared: prev.length };
+  }
+
+  // ---------------------------------------------------------------- textures
+
+  private textureService(): TextureService | null {
+    return this.hasService(TextureService.NAME)
+      ? Container.resolve<TextureService>(TextureService.NAME)
+      : null;
+  }
+
+  public async importTexture(file: File): Promise<unknown> {
+    const service = this.textureService();
+    if (!service) throw new Error("The texture service is unavailable in this environment.");
+    const meta = await service.upload(file);
+    return { imported: true, id: meta.id, name: meta.name, source: meta.source, size: [meta.width, meta.height] };
+  }
+
+  /** Lets the user pick an image file with the native/OS file picker and imports it. */
+  public async importTextureFromDialog(): Promise<unknown> {
+    if (typeof document === "undefined") {
+      throw new Error("No file picker is available in this environment.");
+    }
+    const file = await new Promise<File | null>(resolve => {
+      const input = document.createElement("input");
+      input.type = "file";
+      input.accept = "image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.tga";
+      input.onchange = () => resolve(input.files?.[0] ?? null);
+      input.click();
+    });
+    if (!file) return { imported: false, cancelled: true };
+    return this.importTexture(file);
+  }
+
+  public async removeTexture(textureRef: string): Promise<unknown> {
+    const service = this.textureService();
+    if (!service) throw new Error("The texture service is unavailable in this environment.");
+    const meta = service.get(textureRef) ?? service.findByName(textureRef);
+    if (!meta) throw new Error(`No texture "${textureRef}". Use get_available_textures to list them.`);
+    if (meta.source !== "user") {
+      throw new Error(`"${meta.name}" is a bundled texture and cannot be removed.`);
+    }
+    await service.remove(meta.id);
+    return { removed: true, id: meta.id, name: meta.name };
+  }
+
+  public assignTexture(elementId: string, textureName: string): unknown {
+    const service = this.textureService();
+    if (service) {
+      const known = service.list().some(t => t.name === textureName);
+      if (!known) {
+        const sample = service.list().slice(0, 8).map(t => t.name).join(", ");
+        throw new Error(`Unknown texture "${textureName}". Available textures include: ${sample}.`);
+      }
+    }
+    return this.updateElementProperties(elementId, { texture: textureName });
+  }
+
+  // ------------------------------------------------------------------- canvas
+
+  public getCanvasView(): unknown {
+    const editor = useEditorStore.getState();
+    return {
+      zoom: editor.zoom,
+      pan: [editor.panX, editor.panY],
+      showGrid: editor.showGrid,
+      snapToGrid: editor.snapToGrid,
+      gridSize: editor.gridSize,
+      viewMode: editor.viewMode,
+      canvasMode: editor.canvasMode,
+      uiScale: editor.uiScale,
+      showRulers: editor.showRulers,
+      showOutlines: editor.showOutlines,
+      selection: this.project().hasProject() ? this.selection().ids() : []
+    };
+  }
+
+  public setCanvasView(patch: {
+    zoom?: number;
+    showGrid?: boolean;
+    snapToGrid?: boolean;
+    gridSize?: number;
+    viewMode?: "edit" | "preview";
+    canvasMode?: "select" | "pan" | "marquee";
+    uiScale?: number;
+    showRulers?: boolean;
+    showOutlines?: boolean;
+  }): unknown {
+    const editor = useEditorStore.getState();
+    if (typeof patch.zoom === "number") editor.setZoom(patch.zoom);
+    if (typeof patch.gridSize === "number") editor.setGridSize(patch.gridSize);
+    if (patch.viewMode) editor.setViewMode(patch.viewMode);
+    if (patch.canvasMode) editor.setCanvasMode(patch.canvasMode);
+    if (typeof patch.uiScale === "number") editor.setUiScale(patch.uiScale);
+    if (typeof patch.showGrid === "boolean" && patch.showGrid !== editor.showGrid) editor.toggleGrid();
+    if (typeof patch.snapToGrid === "boolean" && patch.snapToGrid !== editor.snapToGrid) editor.toggleSnap();
+    if (typeof patch.showRulers === "boolean" && patch.showRulers !== editor.showRulers) editor.toggleRulers();
+    if (typeof patch.showOutlines === "boolean" && patch.showOutlines !== editor.showOutlines) editor.toggleOutlines();
+    return this.getCanvasView();
+  }
+
+  /** Aligns the current selection inside its parents (same math as the canvas toolbar). */
+  public alignSelected(mode: string): unknown {
+    const valid: AlignMode[] = ["left", "center-h", "right", "top", "center-v", "bottom"];
+    if (!valid.includes(mode as AlignMode)) {
+      throw new Error(`Invalid align mode "${mode}". Valid modes: ${valid.join(", ")}.`);
+    }
+    const project = this.requireProject();
+    const root = project.getRoot();
+    const rootSize = (root.properties["size"] as [number, number]) ?? [384, 216];
+    const rootBox = { x: 0, y: 0, width: rootSize[0], height: rootSize[1] };
+    const nodes = this.selection()
+      .ids()
+      .map(id => root.findById(id))
+      .filter((n): n is ElementNode => n !== null);
+    if (nodes.length === 0) throw new Error("Nothing is selected. Select elements first (select_elements).");
+    const entries = alignEntries(nodes, mode as AlignMode, rootBox);
+    if (entries.length === 0) return { aligned: 0, mode, note: "Selection is already aligned." };
+    this.updateMultipleElements(entries.map(entry => ({ elementId: entry.elementId, properties: { [entry.key]: entry.next } })));
+    return { aligned: entries.length, mode };
+  }
+
+  // --------------------------------------------------------------- validation
+
+  /**
+   * Structural validation of the open project: names, duplicate siblings,
+   * unknown element types, missing texture references, orphaned bindings and
+   * a real JSON UI render. Returns issues instead of throwing.
+   */
+  public validateProject(): unknown {
+    const project = this.requireProject();
+    const root = project.getRoot();
+    const issues: Array<{ severity: "error" | "warning"; message: string; elementId?: string }> = [];
+    const namePattern = /^[a-zA-Z_][a-zA-Z0-9_.-]*$/;
+    const knownTextures = new Set(
+      (this.textureService()?.list() ?? []).map(t => t.name)
+    );
+    let elementCount = 0;
+    let leafCount = 0;
+
+    const walk = (node: ElementNode): void => {
+      elementCount += 1;
+      if (node.children.length === 0) leafCount += 1;
+      if (!namePattern.test(node.name)) {
+        issues.push({ severity: "error", elementId: node.id, message: `Element name "${node.name}" is not a valid JSON UI name.` });
+      }
+      if (!ElementRegistry.get().get(node.typeId)) {
+        issues.push({ severity: "error", elementId: node.id, message: `Element "${node.name}" has unknown type "${node.typeId}".` });
+      }
+      const siblingNames = new Map<string, number>();
+      for (const child of node.children) siblingNames.set(child.name, (siblingNames.get(child.name) ?? 0) + 1);
+      for (const [childName, count] of siblingNames) {
+        if (count > 1) {
+          issues.push({ severity: "error", elementId: node.id, message: `Duplicate sibling name "${childName}" under "${node.name}".` });
+        }
+      }
+      const texture = node.properties["texture"];
+      if (typeof texture === "string" && texture.length > 0 && knownTextures.size > 0 && !knownTextures.has(texture)) {
+        issues.push({ severity: "warning", elementId: node.id, message: `Element "${node.name}" references unknown texture "${texture}".` });
+      }
+      for (const child of node.children) walk(child);
+    };
+    walk(root);
+
+    const rootSize = root.properties["size"];
+    if (!Array.isArray(rootSize) || rootSize.length !== 2) {
+      issues.push({ severity: "warning", elementId: root.id, message: "Root element has no size property; the exporter will guess 384x216." });
+    }
+
+    const bindingService = this.bindingsService();
+    if (bindingService) {
+      for (const elementId of bindingService.all().keys()) {
+        if (!root.findById(elementId)) {
+          issues.push({ severity: "warning", elementId, message: "Bindings exist for an element that is no longer in the project." });
+        }
+      }
+    }
+
+    let renders = true;
+    try {
+      new JsonUiExporter().export(project.getMeta().namespace, root);
+    } catch (error) {
+      renders = false;
+      issues.push({ severity: "error", message: `JSON UI render failed: ${error instanceof Error ? error.message : String(error)}` });
+    }
+
+    return {
+      valid: !issues.some(issue => issue.severity === "error"),
+      renders,
+      elementCount,
+      leafCount,
+      maxDepth: this.depth(root),
+      issues
+    };
+  }
+
+  // ------------------------------------------------------------ files & worlds
+
+  private fileService(): FileService {
+    return Container.resolve<FileService>(FileService.NAME);
+  }
+
+  /**
+   * Saves an export through the real file picker (native dialog in Electron,
+   * download/file picker on the web). Returns cancelled when the user aborts.
+   */
+  public async exportToFile(request: {
+    format: "json-ui" | "jfproject" | "mcaddon" | "mcpack";
+    filename?: string;
+    settings?: Partial<AddonExportSettings>;
+  }): Promise<unknown> {
+    const project = this.requireProject();
+    const meta = project.getMeta();
+    const files = this.fileService();
+    const suggested = request.filename?.trim();
+
+    if (request.format === "json-ui") {
+      const exported = this.exportJsonUi() as { text: string };
+      const handle = await files.saveFile(exported.text, suggested ?? `${meta.name}-ui.json`, [
+        { name: "JSON UI", extensions: ["json"] }
+      ]);
+      return handle
+        ? { saved: true, format: request.format, filename: handle.name, path: handle.path ?? null }
+        : { saved: false, cancelled: true, format: request.format };
+    }
+    if (request.format === "jfproject") {
+      const exported = (await this.exportJfProject()) as { text: string };
+      const handle = await files.saveFile(exported.text, suggested ?? `${meta.name}.jfproject`, [
+        { name: "JsonForge Project", extensions: ["jfproject"] }
+      ]);
+      return handle
+        ? { saved: true, format: request.format, filename: handle.name, path: handle.path ?? null }
+        : { saved: false, cancelled: true, format: request.format };
+    }
+
+    const built = (await this.buildAddon(request.settings ?? {})) as { filename: string; base64: string; bytes: number };
+    const binary = base64ToBytes(built.base64);
+    const handle = await files.saveBinaryFile(binary, suggested ?? built.filename, [
+      { name: request.format === "mcaddon" ? "Minecraft Addon" : "Minecraft Pack", extensions: [request.format] }
+    ]);
+    return handle
+      ? { saved: true, format: request.format, filename: handle.name, path: handle.path ?? null, bytes: built.bytes }
+      : { saved: false, cancelled: true, format: request.format };
+  }
+
+  /** Replaces the current project with a user-picked JSON UI file. */
+  public async importJsonUiFromDialog(): Promise<unknown> {
+    const result = await this.fileService().openFile([{ name: "JSON UI", extensions: ["json"] }]);
+    if (!result) return { imported: false, cancelled: true };
+    const { namespace, root } = new JsonUiImporter().import(result.content);
+    const meta = {
+      id: nanoid(12),
+      name: root.name,
+      namespace,
+      rootId: root.id,
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    };
+    this.project().set(meta, root);
+    this.history().clear({ keepTransaction: true });
+    this.selection().clear();
+    this.deps.notify();
+    return { imported: true, name: meta.name, namespace, elementCount: this.countNodes(root), sourceFile: result.handle.name };
+  }
+
+  /** Replaces the current project with a user-picked .jfproject bundle. */
+  public async importJfProjectFromDialog(): Promise<unknown> {
+    const result = await this.fileService().openFile([
+      { name: "JsonForge Project", extensions: ["jfproject"] },
+      { name: "JsonForge Outline", extensions: ["jfproj", "json"] }
+    ]);
+    if (!result) return { imported: false, cancelled: true };
+    const looksBundled =
+      result.handle.name.endsWith(".jfproject") ||
+      result.content.includes('"format":"jfproject"') ||
+      result.content.includes('"format": "jfproject"');
+    if (looksBundled) {
+      await JfProjectFormat.import(result.content);
+    } else {
+      this.project().load(ProjectSerializer.fromJson(result.content));
+    }
+    this.history().clear({ keepTransaction: true });
+    this.selection().clear();
+    this.deps.notify();
+    const meta = this.project().getMeta();
+    return { imported: true, name: meta.name, namespace: meta.namespace, sourceFile: result.handle.name, elementCount: this.countNodes(this.project().getRoot()) };
+  }
+
+  public async listWorlds(): Promise<unknown> {
+    if (!this.hasService(WorldInstallService.NAME)) return { worlds: [] };
+    const service = Container.resolve<WorldInstallService>(WorldInstallService.NAME);
+    const worlds = await service.listWorlds();
+    return { worlds: worlds.map((w, index) => ({ index, name: w.name, folder: w.folder, path: w.path })) };
+  }
+
+  /** Builds the addon and installs it into a Minecraft Bedrock world. */
+  public async installAddonToWorld(worldRef: string, settings?: Partial<AddonExportSettings>): Promise<unknown> {
+    if (!this.hasService(WorldInstallService.NAME)) throw new Error("World install is unavailable in this environment.");
+    const service = Container.resolve<WorldInstallService>(WorldInstallService.NAME);
+    const worlds = await service.listWorlds();
+    if (worlds.length === 0) throw new Error("No Minecraft Bedrock worlds were found on this machine.");
+    const world =
+      worlds.find(w => w.name === worldRef || w.path === worldRef || w.folder === worldRef) ??
+      (/^\d+$/.test(worldRef.trim()) ? worlds[Number(worldRef.trim())] : undefined);
+    if (!world) {
+      throw new Error(
+        `No world matches "${worldRef}". Available worlds: ${worlds.map((w, i) => `${i}: ${w.name}`).join(", ")}.`
+      );
+    }
+    const exporter = Container.resolve<AddonExportService>(AddonExportService.NAME);
+    const merged: AddonExportSettings = { ...exporter.defaults(), ...(settings ?? {}) };
+    const result = await exporter.build(merged);
+    const installed = await service.install(result, world);
+    return {
+      installed: true,
+      world: world.name,
+      packsWritten: installed.packs,
+      filename: result.filename,
+      warnings: result.warnings
+    };
+  }
+
+  // ------------------------------------------------------------ notifications
+
+  /** Raises a user-facing notification through the notification center (rate-limited). */
+  public notifyUser(title: string, body?: string, priority: "normal" | "high" = "normal"): unknown {
+    if (!this.hasService(NotificationService.NAME)) {
+      return { delivered: false, reason: "Notification center is unavailable in this environment." };
+    }
+    const service = Container.resolve<NotificationService>(NotificationService.NAME);
+    const notification = service.notify({
+      category: "system",
+      title,
+      body,
+      important: priority === "high",
+      fromAgent: true
+    });
+    return { delivered: notification !== null, id: notification?.id ?? null, title };
   }
 
   // ---------------------------------------------------------------- helpers

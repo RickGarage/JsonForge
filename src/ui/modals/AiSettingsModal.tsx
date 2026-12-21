@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, Check, KeyRound, Loader2, Plug, Plus, ShieldCheck, Trash2, XCircle } from "lucide-react";
 import { ModalShell } from "./ModalShell";
 import { useAgentStore } from "../../state/agentStore";
-import { AiProviderInfo } from "../../core/ai/types";
+import { AiProviderInfo, assertProxySupportedByPlatform, parseProxyUrl, proxyModeOf, redactProxyUrl } from "../../core/ai/types";
 
 interface Props {
   open: boolean;
@@ -15,6 +15,7 @@ interface FormState {
   baseUrl: string;
   model: string;
   apiKey: string;
+  proxyUrl: string;
   temperature: string;
   maxTokens: string;
   timeoutMs: string;
@@ -35,6 +36,7 @@ function blankForm(): FormState {
     baseUrl: "",
     model: "",
     apiKey: "",
+    proxyUrl: "",
     temperature: "",
     maxTokens: "",
     timeoutMs: "",
@@ -51,6 +53,8 @@ function formFromProvider(provider: AiProviderInfo): FormState {
     model: provider.model,
     // The stored key is never sent back to the renderer: leave the field empty.
     apiKey: "",
+    // Proxy password is redacted (***): saving as-is keeps the stored password.
+    proxyUrl: provider.proxyUrl ?? "",
     temperature: provider.temperature !== undefined ? String(provider.temperature) : "",
     maxTokens: provider.maxTokens !== undefined ? String(provider.maxTokens) : "",
     timeoutMs: provider.timeoutMs !== undefined ? String(provider.timeoutMs) : "",
@@ -115,6 +119,18 @@ export function AiSettingsModal({ open, onClose }: Props) {
       return "Base URL is not a valid URL.";
     }
     if (!form.model.trim()) return "Model identifier is required.";
+    if (form.proxyUrl.trim()) {
+      try {
+        // Strip a redacted saved password first (keep-credentials flow), then
+        // validate both the URL shape and desktop-platform support - e.g.
+        // authenticated SOCKS is rejected here instead of failing later.
+        const candidate = form.proxyUrl.trim().replace(":***@", "@");
+        parseProxyUrl(candidate);
+        assertProxySupportedByPlatform(candidate);
+      } catch (error) {
+        return error instanceof Error ? error.message : "Proxy URL is invalid.";
+      }
+    }
     if (form.temperature.trim()) {
       const value = Number(form.temperature);
       if (!Number.isFinite(value) || value < 0 || value > 2) return "Temperature must be between 0 and 2.";
@@ -145,6 +161,7 @@ export function AiSettingsModal({ open, onClose }: Props) {
     model: form.model.trim(),
     // An empty key field on an existing provider means "keep the saved key".
     apiKey: form.apiKey.trim() === "" ? undefined : form.apiKey.trim(),
+    proxyUrl: form.proxyUrl.trim(),
     temperature: form.temperature.trim() ? Number(form.temperature) : undefined,
     maxTokens: form.maxTokens.trim() ? Number(form.maxTokens) : undefined,
     timeoutMs: form.timeoutMs.trim() ? Number(form.timeoutMs) : undefined,
@@ -186,7 +203,8 @@ export function AiSettingsModal({ open, onClose }: Props) {
         maxTokens: payload.maxTokens,
         timeoutMs: payload.timeoutMs,
         chatPath: payload.chatPath,
-        extraHeaders: payload.extraHeaders
+        extraHeaders: payload.extraHeaders,
+        proxyUrl: payload.proxyUrl || undefined
       }
     });
   };
@@ -238,6 +256,7 @@ export function AiSettingsModal({ open, onClose }: Props) {
                   ) : (
                     <span className="jf-pill">no key</span>
                   )}
+                  {provider.proxyUrl && <span className="jf-pill jf-pill--proxy">proxy: {provider.proxyMode}</span>}
                 </span>
               </button>
             ))}
@@ -336,6 +355,24 @@ export function AiSettingsModal({ open, onClose }: Props) {
                     <code>backend: {storageBackend}</code>
                   </>
                 )}
+              </span>
+            </div>
+
+            <div className="jf-form__row jf-form__row--wide">
+              <label htmlFor="ai-proxy">Proxy URL (optional)</label>
+              <input
+                id="ai-proxy"
+                className="jf-input"
+                spellCheck={false}
+                value={form.proxyUrl}
+                placeholder="socks5://127.0.0.1:20170"
+                onChange={e => patch({ proxyUrl: e.target.value })}
+              />
+              <span className="jf-form__hint">
+                {form.proxyUrl.trim()
+                  ? `Mode: ${proxyModeOf(form.proxyUrl)} · ${redactProxyUrl(form.proxyUrl) ?? ""} — only this provider's requests use it. Leave empty for a direct connection.`
+                  : "Direct connection. Use a proxy URL like socks5://127.0.0.1:20170 or http://user:pass@host:8080 to route this provider through it. SOCKS proxies must be unauthenticated (no user:pass@) - the desktop networking stack cannot do SOCKS authentication; use an http:// proxy for credential-based proxies."}{" "}
+                Proxies apply in the desktop app; the web build cannot route through a proxy (the browser controls networking).
               </span>
             </div>
 

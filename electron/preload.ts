@@ -67,6 +67,16 @@ const bridge = {
     }
   },
 
+  notify: {
+    show: (payload: { id: string; title: string; body?: string }): Promise<void> =>
+      ipcRenderer.invoke("notify:show", payload),
+    onClicked: (handler: (id: string) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, payload: { id: string }) => handler(payload.id);
+      ipcRenderer.on("notify:clicked", listener);
+      return () => ipcRenderer.removeListener("notify:clicked", listener);
+    }
+  },
+
   discord: {
     setActivity: (activity: {
       state?: string;

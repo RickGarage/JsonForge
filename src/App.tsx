@@ -11,12 +11,12 @@ import { TexturesPanel } from "./ui/panels/TexturesPanel";
 import { BindingsPanel } from "./ui/panels/BindingsPanel";
 import { JsonPreviewPanel } from "./ui/panels/JsonPreviewPanel";
 import { AgentPanel } from "./ui/panels/AgentPanel";
+import { AgentWorkspace } from "./ui/workspace/AgentWorkspace";
 import { AiSettingsModal } from "./ui/modals/AiSettingsModal";
 import { NewProjectModal } from "./ui/modals/NewProjectModal";
 import { SettingsModal } from "./ui/modals/SettingsModal";
 import { AboutModal } from "./ui/modals/AboutModal";
 import { ExportAddonModal } from "./ui/modals/ExportAddonModal";
-import { WelcomeScreen } from "./ui/welcome/WelcomeScreen";
 import { useServiceSync } from "./hooks/useServices";
 import { Container } from "./core/di/Container";
 import { ProjectService } from "./core/services/ProjectService";
@@ -27,6 +27,8 @@ import { JfProjectFormat } from "./core/io/JfProjectFormat";
 import { ElementNode } from "./core/element/ElementNode";
 import { useProjectStore } from "./state/projectStore";
 import { useEditorStore } from "./state/editorStore";
+import { useUiStore } from "./state/uiStore";
+import { useNotificationStore } from "./state/notificationStore";
 
 function countElements(node: ElementNode): number {
   let n = 1;
@@ -94,11 +96,26 @@ export function App() {
   const [layout, setLayout] = useState<DockNode | null>(DEFAULT_LAYOUT);
   const [hasProject, setHasProject] = useState(false);
 
+  const view = useUiStore(state => state.view);
+
+  useEffect(() => {
+    useNotificationStore.getState().init();
+  }, []);
+
   useEffect(() => {
     const project = Container.resolve<ProjectService>(ProjectService.NAME);
     setHasProject(project.hasProject());
-    const offChanged = project.bus.on("project:changed", () => setHasProject(true));
-    const offClosed = project.bus.on("project:closed", () => setHasProject(false));
+    const offChanged = project.bus.on("project:changed", () => {
+      setHasProject(true);
+      // Agent-first flow: opening/creating a project (by the agent or from
+      // the workspace) lands straight in the editor; the conversation stays
+      // available in the docked agent panel.
+      useUiStore.getState().showEditor();
+    });
+    const offClosed = project.bus.on("project:closed", () => {
+      setHasProject(false);
+      useUiStore.getState().showWorkspace();
+    });
     return () => {
       offChanged();
       offClosed();
@@ -267,15 +284,10 @@ export function App() {
     []
   );
 
-  if (!hasProject) {
+  if (!hasProject || view === "workspace") {
     return (
       <div className="jf-app">
-        <WelcomeScreen
-          onEnter={() => {
-            setHasProject(true);
-            refresh();
-          }}
-        />
+        <AgentWorkspace hasProject={hasProject} onOpenSettings={() => setShowAiSettings(true)} />
         <NewProjectModal
           open={showNewProject}
           onClose={() => {
@@ -299,6 +311,7 @@ export function App() {
         onShowNewProject={() => setShowNewProject(true)}
         onShowExportAddon={() => setShowExportAddon(true)}
         onCloseProject={() => Container.resolve<ProjectService>(ProjectService.NAME).close()}
+        onShowWorkspace={() => useUiStore.getState().showWorkspace()}
       />
       <div className="jf-app__body">
         <DockLayout panels={panels} initial={layout ?? DEFAULT_LAYOUT} onChange={setLayout} />

@@ -168,6 +168,34 @@ if [ -n "$APPIMAGE" ] && [ -s "$APPIMAGE" ]; then
   fi
 fi
 
+
+# Surface each failed smoke check as a GitHub Actions annotation so the
+# failing check name/detail is visible without downloading the full logs.
+report_smoke_failures() {
+  local logfile="$1"
+  python3 - "$logfile" <<'PYEOF' || true
+import json, re, sys
+try:
+    text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+except OSError:
+    sys.exit(0)
+lines = [ln for ln in text.splitlines() if "JF_SMOKE_RESULT " in ln]
+if not lines:
+    print("::error title=Smoke test::No JF_SMOKE_RESULT line found in smoke log (app may have crashed or hung).")
+    sys.exit(0)
+raw = lines[-1].split("JF_SMOKE_RESULT ", 1)[1].strip()
+try:
+    data = json.loads(raw)
+except Exception:
+    print("::error title=Smoke test::Could not parse JF_SMOKE_RESULT payload.")
+    sys.exit(0)
+for check in data.get("checks", []):
+    if not check.get("ok"):
+        detail = str(check.get("detail", ""))[:300].replace("%", "%25").replace("\r", " ").replace("\n", " ")
+        print(f"::error title=Smoke check failed: {check.get('name', '?')}::{detail}")
+PYEOF
+}
+
 if [ "$SKIP_SMOKE" != "1" ]; then
   section "Packaged app smoke test"
   if ! command -v xvfb-run >/dev/null 2>&1; then
@@ -179,6 +207,7 @@ if [ "$SKIP_SMOKE" != "1" ]; then
         ok "AppImage smoke test passed"
       else
         fail "AppImage smoke test failed"
+        report_smoke_failures /tmp/jf-appimage-smoke.log
         tail -40 /tmp/jf-appimage-smoke.log || true
       fi
       grep -o 'JF_SMOKE_RESULT .*' /tmp/jf-appimage-smoke.log | tail -1 || true
@@ -190,6 +219,7 @@ if [ "$SKIP_SMOKE" != "1" ]; then
         ok "DEB payload smoke test passed"
       else
         fail "DEB payload smoke test failed"
+        report_smoke_failures /tmp/jf-deb-smoke.log
         tail -40 /tmp/jf-deb-smoke.log || true
       fi
       grep -o 'JF_SMOKE_RESULT .*' /tmp/jf-deb-smoke.log | tail -1 || true

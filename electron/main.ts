@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, dialog, Menu, shell } from "electron";
+import { app, BrowserWindow, ipcMain, dialog, Menu, shell, Notification } from "electron";
 import { fileURLToPath } from "node:url";
 import { dirname, extname, join } from "node:path";
 import { readFile, writeFile, mkdir, readdir, stat, rm, access } from "node:fs/promises";
@@ -8,6 +8,10 @@ import { DiscordRpcManager, DiscordActivityState } from "./DiscordRpcManager";
 import { AutoUpdaterManager } from "./AutoUpdaterManager";
 import { AiBridge } from "./AiBridge";
 import { AiProviderStore } from "./ai/AiProviderStore";
+import { ProviderSessionPool } from "./ai/ProviderSessions";
+import { streamChatCompletion, testProviderConnection } from "../src/core/ai/AiProviderClient";
+import type { AiProviderConfig, AiStreamEvent } from "../src/core/ai/types";
+import { startHttpProxyTestServer, startProxyTargetServer, startSocks5TestServer } from "./smoke/proxyTestServers";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const isDev = !app.isPackaged;
@@ -304,6 +308,252 @@ class SmokeRunner {
         }
         await mock?.close();
       }
+    // ------------------------------------------------------------------
+    // Real Electron proxy transport checks. These exercise the actual
+    // Chromium stack - session.fromPartition() + awaited setProxy() +
+    // session.fetch() - against local SOCKS5 / authenticated HTTP proxy
+    // servers and a local SSE target. They prove the per-provider proxy
+    // configuration (e.g. socks5://127.0.0.1:20170) works in the packaged
+    // app, that a dead proxy fails loudly with zero direct requests, and
+    // that providers cannot interfere with each other.
+    // ------------------------------------------------------------------
+    {
+      const pool = new ProviderSessionPool();
+      const socks = await startSocks5TestServer(20170).catch(() => startSocks5TestServer());
+      const socksSecond = await startSocks5TestServer();
+      const httpProxy = await startHttpProxyTestServer({ username: "alice", password: "s3cret" });
+      const target = await startProxyTargetServer();
+      const withTimeout = async <T>(promise: Promise<T>, ms: number, label: string): Promise<T> =>
+        Promise.race([
+          promise,
+          new Promise<T>((_resolve, reject) => setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms))
+        ]);
+      const cfgFor = (id: string, proxyUrl?: string): AiProviderConfig => ({
+        id,
+        name: id,
+        baseUrl: target.baseUrl,
+        model: "smoke-model",
+        apiKey: "smoke-proxy-key",
+        proxyUrl,
+        timeoutMs: 20_000
+      });
+      const collect = async (cfg: AiProviderConfig, signal?: AbortSignal): Promise<AiStreamEvent[]> => {
+        const fetchFn = await pool.getFetch(cfg);
+        const events: AiStreamEvent[] = [];
+        for await (const event of streamChatCompletion(
+          cfg,
+          { messages: [{ role: "user", content: "hi" }], tools: [] },
+          signal,
+          fetchFn
+        )) {
+          events.push(event);
+          if (event.type === "error" || event.type === "done") break;
+        }
+        return events;
+      };
+
+      try {
+        // 1) SSE streaming through the real SOCKS5 proxy.
+        try {
+          target.mode = "text";
+          const before = target.requests.length;
+          const events = await withTimeout(collect(cfgFor("smoke-proxy-a", socks.proxyUrl)), 30_000, "socks5 stream");
+          const text = events.filter(e => e.type === "text-delta").map(e => (e.type === "text-delta" ? e.delta : "")).join("");
+          const ok =
+            text.includes("ready") &&
+            events.some(e => e.type === "done") &&
+            socks.connections >= 1 &&
+            target.requests.length === before + 1;
+          add("electron-socks5-stream", ok, `text=${JSON.stringify(text)} socksConns=${socks.connections} targetReqs=${target.requests.length}`);
+        } catch (error) {
+          add("electron-socks5-stream", false, error instanceof Error ? error.message : String(error));
+        }
+
+        // 2) Tool-calling SSE through the same proxy transport.
+        try {
+          target.mode = "tool";
+          const events = await withTimeout(collect(cfgFor("smoke-proxy-a", socks.proxyUrl)), 30_000, "socks5 toolcall");
+          const toolEvent = events.find(e => e.type === "tool-calls");
+          const ok = toolEvent?.type === "tool-calls" && toolEvent.calls[0]?.name === "get_project_state";
+          add("electron-socks5-toolcall", ok, JSON.stringify(events).slice(0, 160));
+        } catch (error) {
+          add("electron-socks5-toolcall", false, error instanceof Error ? error.message : String(error));
+        }
+
+        // 3) Cancellation mid-stream through the proxy.
+        try {
+          target.mode = "hang";
+          const abort = new AbortController();
+          const fetchFn = await pool.getFetch(cfgFor("smoke-proxy-a", socks.proxyUrl));
+          const collected: string[] = [];
+          const drain = (async () => {
+            for await (const event of streamChatCompletion(
+              cfgFor("smoke-proxy-a", socks.proxyUrl),
+              { messages: [{ role: "user", content: "hi" }], tools: [] },
+              abort.signal,
+              fetchFn
+            )) {
+              if (event.type === "text-delta") {
+                collected.push(event.delta);
+                abort.abort();
+              }
+              if (event.type === "error" || event.type === "done") break;
+            }
+          })();
+          await withTimeout(drain.catch(() => undefined), 15_000, "socks5 cancel");
+          const ok = collected.join("").includes("hel") && !collected.join("").includes("lo");
+          add("electron-socks5-cancel", ok, `collected=${JSON.stringify(collected.join(""))}`);
+        } catch (error) {
+          add("electron-socks5-cancel", false, error instanceof Error ? error.message : String(error));
+        }
+
+        // 4) Unavailable SOCKS5 proxy: clear error, ZERO direct requests.
+        try {
+          const probe = await startSocks5TestServer();
+          const deadPort = probe.port;
+          await probe.close();
+          const before = target.requests.length;
+          const events = await withTimeout(
+            collect(cfgFor("smoke-proxy-dead", `socks5://127.0.0.1:${deadPort}`)),
+            45_000,
+            "dead socks5"
+          );
+          const errorEvent = events.find(e => e.type === "error");
+          const message = errorEvent?.type === "error" ? errorEvent.message : "";
+          const ok =
+            Boolean(errorEvent) &&
+            message.includes(`127.0.0.1:${deadPort}`) &&
+            /proxy/i.test(message) &&
+            target.requests.length === before;
+          add("electron-socks5-unavailable-no-fallback", ok, `message=${message.slice(0, 180)} targetReqs=${target.requests.length - before}`);
+        } catch (error) {
+          add("electron-socks5-unavailable-no-fallback", false, error instanceof Error ? error.message : String(error));
+        }
+
+        // 5) Authenticated SOCKS5 is rejected up front (Chromium SOCKS is
+        //    unauthenticated) - no request is issued at all.
+        try {
+          const before = target.requests.length;
+          let rejected: string | null = null;
+          try {
+            await pool.getFetch(cfgFor("smoke-proxy-auth", `socks5://alice:s3cret@127.0.0.1:${socks.port}`));
+          } catch (error) {
+            rejected = error instanceof Error ? error.message : String(error);
+          }
+          const ok = Boolean(rejected) && /not supported|unauthenticated/i.test(rejected ?? "") && target.requests.length === before;
+          add("electron-socks5-auth-unsupported", ok, `rejected=${(rejected ?? "none").slice(0, 160)}`);
+        } catch (error) {
+          add("electron-socks5-auth-unsupported", false, error instanceof Error ? error.message : String(error));
+        }
+
+        // 6) Changing a provider's proxy reroutes subsequent requests.
+        try {
+          target.mode = "text";
+          const socksBefore = socks.connections;
+          const secondBefore = socksSecond.connections;
+          const result = await withTimeout(
+            testProviderConnection(cfgFor("smoke-proxy-a", socksSecond.proxyUrl), undefined, await pool.getFetch(cfgFor("smoke-proxy-a", socksSecond.proxyUrl))),
+            30_000,
+            "socks5 config change"
+          );
+          const ok = result.ok && socksSecond.connections > secondBefore && socks.connections === socksBefore;
+          add("electron-socks5-config-change", ok, `ok=${result.ok} second=${socksSecond.connections} first=${socks.connections}`);
+        } catch (error) {
+          add("electron-socks5-config-change", false, error instanceof Error ? error.message : String(error));
+        }
+
+        // 7) Provider isolation: a direct provider and a proxied provider
+        //    operate side by side without interfering.
+        try {
+          const secondBefore = socksSecond.connections;
+          const direct = await withTimeout(
+            testProviderConnection(cfgFor("smoke-proxy-direct"), undefined, await pool.getFetch(cfgFor("smoke-proxy-direct"))),
+            30_000,
+            "direct provider"
+          );
+          const directOk = direct.ok && socksSecond.connections === secondBefore;
+          // Drop pooled tunnels so the proxied request must open a NEW
+          // connection to the proxy (a reused keep-alive tunnel would not
+          // increment the proxy's connection counter).
+          pool.invalidate("smoke-proxy-a");
+          const proxied = await withTimeout(
+            testProviderConnection(cfgFor("smoke-proxy-a", socksSecond.proxyUrl), undefined, await pool.getFetch(cfgFor("smoke-proxy-a", socksSecond.proxyUrl))),
+            30_000,
+            "proxied provider"
+          );
+          const ok = directOk && proxied.ok && socksSecond.connections > secondBefore;
+          add("electron-proxy-provider-isolation", ok, `direct=${direct.ok}/${socksSecond.connections === secondBefore} proxied=${proxied.ok}`);
+        } catch (error) {
+          add("electron-proxy-provider-isolation", false, error instanceof Error ? error.message : String(error));
+        }
+
+        // 8) HTTP proxy authentication via Electron's login handler.
+        try {
+          target.mode = "text";
+          const cfg = cfgFor("smoke-http-auth", httpProxy.proxyUrl);
+          const result = await withTimeout(
+            testProviderConnection(cfg, undefined, await pool.getFetch(cfg)),
+            30_000,
+            "http proxy auth"
+          );
+          const ok = result.ok && httpProxy.authedRequests >= 1;
+          add("electron-http-proxy-auth", ok, `ok=${result.ok} authed=${httpProxy.authedRequests} challenges=${httpProxy.challenges} msg=${result.ok ? "" : result.message.slice(0, 140)}`);
+        } catch (error) {
+          add("electron-http-proxy-auth", false, error instanceof Error ? error.message : String(error));
+        }
+
+        // 9) Wrong HTTP proxy password fails cleanly (no password leakage,
+        //    no direct fallback to the target). Uses its OWN proxy endpoint
+        //    so the credential-conflict guard (check 10) does not mask the
+        //    genuine authentication failure being exercised here.
+        try {
+          const wrongProxy = await startHttpProxyTestServer({ username: "alice", password: "s3cret" });
+          try {
+            const before = target.requests.length;
+            const cfg = cfgFor("smoke-http-wrong", `http://alice:wrongpass@127.0.0.1:${wrongProxy.port}`);
+            const result = await withTimeout(
+              testProviderConnection(cfg, undefined, await pool.getFetch(cfg)),
+              45_000,
+              "http proxy wrong password"
+            );
+            const ok =
+              !result.ok &&
+              !result.message.includes("wrongpass") &&
+              !result.message.includes("s3cret") &&
+              target.requests.length === before;
+            add("electron-http-proxy-auth-rejected", ok, `ok=${result.ok} msg=${result.message.slice(0, 160)} leaked=${target.requests.length - before}`);
+          } finally {
+            pool.invalidate("smoke-http-wrong");
+            await wrongProxy.close().catch(() => undefined);
+          }
+        } catch (error) {
+          add("electron-http-proxy-auth-rejected", false, error instanceof Error ? error.message : String(error));
+        }
+
+        // 10) Two providers on one proxy endpoint with different
+        //     credentials: the conflicting configuration is rejected
+        //     explicitly instead of risking mixed-up credentials.
+        try {
+          let rejected: string | null = null;
+          try {
+            await pool.getFetch(cfgFor("smoke-http-conflict", `http://bob:hunter2@127.0.0.1:${httpProxy.port}`));
+          } catch (error) {
+            rejected = error instanceof Error ? error.message : String(error);
+          }
+          const ok = Boolean(rejected) && /different credentials/i.test(rejected ?? "") && !(rejected ?? "").includes("hunter2");
+          add("electron-http-proxy-credential-conflict", ok, `rejected=${(rejected ?? "none").slice(0, 160)}`);
+        } catch (error) {
+          add("electron-http-proxy-credential-conflict", false, error instanceof Error ? error.message : String(error));
+        }
+      } finally {
+        pool.dispose();
+        await socks.close().catch(() => undefined);
+        await socksSecond.close().catch(() => undefined);
+        await httpProxy.close().catch(() => undefined);
+        await target.close().catch(() => undefined);
+      }
+    }
+
     } catch (error) {
       add("smoke-exception", false, error instanceof Error ? error.message : String(error));
     }
@@ -599,6 +849,41 @@ class DiscordBridge {
   }
 }
 
+/**
+ * Native desktop notifications (Linux libnotify via the system daemon -
+ * including Linux Mint XFCE's xfce4-notifyd - Windows banners, macOS
+ * notifications). Clicking one focuses the app and tells the renderer which
+ * notification id was activated.
+ */
+class NotificationBridge {
+  public constructor(private readonly window: () => BrowserWindow | null) {}
+
+  public register(): void {
+    ipcMain.handle("notify:show", (_event, payload: { id: string; title: string; body?: string }) => {
+      try {
+        if (!payload?.title || !Notification.isSupported()) return;
+        const notification = new Notification({
+          title: payload.title,
+          body: payload.body ?? "",
+          silent: false
+        });
+        notification.on("click", () => {
+          const win = this.window();
+          if (win) {
+            if (win.isMinimized()) win.restore();
+            win.show();
+            win.focus();
+            win.webContents.send("notify:clicked", { id: payload.id });
+          }
+        });
+        notification.show();
+      } catch {
+        /* native delivery unavailable - the in-app center still works */
+      }
+    });
+  }
+}
+
 class JsonForgeApp {
   private readonly pending = new PendingOpenQueue();
   private readonly windowManager = new WindowManager(this.pending);
@@ -610,6 +895,7 @@ class JsonForgeApp {
   private readonly discordBridge = new DiscordBridge(this.discordRpc);
   private readonly aiStore = new AiProviderStore();
   private readonly aiBridge = new AiBridge(this.aiStore);
+  private readonly notificationBridge = new NotificationBridge(() => this.windowManager.get());
   private readonly updater = new AutoUpdaterManager();
 
   public bootstrap(): void {
@@ -668,6 +954,7 @@ class JsonForgeApp {
       this.dialogBridge.register(() => this.windowManager.get());
       this.discordBridge.register();
       this.aiBridge.register();
+      this.notificationBridge.register();
       ipcMain.handle("file:consumeOpenRequest", () => this.pending.consume());
 
       const window = this.windowManager.create();

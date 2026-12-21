@@ -6,6 +6,8 @@
  * names the tool's neighbours and the common mistakes.
  */
 import { ProjectController } from "../ProjectController";
+import { TemplateRegistry } from "../../services/templates/ProjectTemplates";
+import { createAppTools } from "./AppTools";
 import { ANCHORS, ToolContext, ToolDefinition, ToolResult, errorResult, okResult } from "./types";
 
 const ANCHOR_ENUM = [...ANCHORS];
@@ -37,14 +39,18 @@ function buildProjectTools(controller: ProjectController): ToolDefinition[] {
     {
       name: "create_project",
       description:
-        "Create a brand new project. Only works when no project is currently open (after the user closed or has none open). Templates: blank (empty 384x216 root panel) or server_form (form scaffold).",
+        "Create a brand new project from a template in the shared template registry. Only works when no project is currently open (use close_project first if one is). Templates: blank (empty 384x216 screen), server_form (dialog form scaffold), dialog (centered dialog), list (scrolling form buttons), scoreboard (Scoreboard Sidebar HUD - use for score HUDs), stats_menu (scoreboard stats form), hud (HUD stat panel + hotbar). Use list_project_templates for details; the result reports the template's natural addon screenTarget.",
       mutating: true,
       inputSchema: {
         type: "object",
         properties: {
           name: { type: "string", minLength: 1, description: "Project display name" },
           namespace: { type: "string", description: "JSON UI namespace, e.g. custom_namespace" },
-          template: { type: "string", enum: ["blank", "server_form"], description: "Template id, default blank" }
+          template: {
+            type: "string",
+            enum: TemplateRegistry.ids(),
+            description: "Template id from the shared registry, default blank"
+          }
         },
         required: ["name"],
         additionalProperties: false
@@ -54,7 +60,7 @@ function buildProjectTools(controller: ProjectController): ToolDefinition[] {
           controller.createProject(
             args["name"] as string,
             (args["namespace"] as string | undefined) ?? "custom_namespace",
-            (args["template"] as "blank" | "server_form" | undefined) ?? "blank"
+            (args["template"] as string | undefined) ?? "blank"
           )
         )
     },
@@ -613,7 +619,8 @@ export function createBuiltinTools(controller: ProjectController): ToolDefinitio
     ...buildElementTools(controller),
     ...buildPropertyTools(controller),
     ...buildEditorTools(controller),
-    ...buildExportTools(controller)
+    ...buildExportTools(controller),
+    ...createAppTools(controller)
   ];
   // Every tool runs under the task's run id so all mutations of one agent
   // request are recorded in the same history transaction (one Undo step).
@@ -641,7 +648,20 @@ export const MUTATING_TOOL_NAMES = new Set<string>([
   "set_element_size",
   "set_element_offset",
   "undo",
-  "redo"
+  "redo",
+  "open_recent_project",
+  "save_project",
+  "close_project",
+  "apply_preset",
+  "set_element_bindings",
+  "clear_element_bindings",
+  "assign_texture",
+  "import_texture",
+  "remove_texture",
+  "align_elements",
+  "import_json_ui",
+  "import_jfproject",
+  "install_addon_to_world"
 ]);
 
 export type { ToolResult };

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { Hammer } from "lucide-react";
+import { Bot, Hammer } from "lucide-react";
+import { NotificationCenter } from "../notifications/NotificationCenter";
 import { useProjectStore } from "../../state/projectStore";
 import { Container } from "../../core/di/Container";
 import { HistoryService } from "../../core/services/HistoryService";
@@ -18,6 +19,7 @@ interface Props {
   onShowNewProject(): void;
   onShowExportAddon(): void;
   onCloseProject(): void;
+  onShowWorkspace(): void;
 }
 
 interface MenuDef {
@@ -31,7 +33,8 @@ export function MenuBar({
   onShowAbout,
   onShowNewProject,
   onShowExportAddon,
-  onCloseProject
+  onCloseProject,
+  onShowWorkspace
 }: Props) {
   const namespace = useProjectStore(s => s.namespace);
   const dirty = useProjectStore(s => s.dirty);
@@ -80,6 +83,7 @@ export function MenuBar({
   const ai: MenuDef = {
     label: "AI",
     items: [
+      { label: "Agent Workspace", action: onShowWorkspace },
       { label: "AI Provider Settings...", action: onShowAiSettings },
       { label: "New Conversation", action: () => useAgentStore.getState().newConversation() },
       { label: "Clear Conversation", action: () => useAgentStore.getState().clearConversation() }
@@ -135,6 +139,15 @@ export function MenuBar({
         ))}
       </div>
       <div className="jf-menubar__right">
+        <button
+          type="button"
+          className="jf-menubar__btn jf-menubar__workspace-btn"
+          onClick={onShowWorkspace}
+          title="Open the AI-first workspace"
+        >
+          <Bot size={13} strokeWidth={2} /> Agent Workspace
+        </button>
+        <NotificationCenter />
         <label className="jf-menubar__field">
           <span>namespace</span>
           <input

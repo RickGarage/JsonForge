@@ -54,6 +54,15 @@ const bridge = {
     }
   },
 
+  notify: {
+    show: (payload) => ipcRenderer.invoke("notify:show", payload),
+    onClicked(handler) {
+      const listener = (_event, payload) => handler(payload && payload.id);
+      ipcRenderer.on("notify:clicked", listener);
+      return () => ipcRenderer.removeListener("notify:clicked", listener);
+    }
+  },
+
   discord: {
     setActivity: (activity) => ipcRenderer.invoke("discord:setActivity", activity),
     setIdle: () => ipcRenderer.invoke("discord:setIdle")

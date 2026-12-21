@@ -14,7 +14,9 @@ import {
   AiProviderError,
   AiStreamEvent,
   AiToolCall,
-  normalizeBaseUrl
+  normalizeBaseUrl,
+  parseProxyUrl,
+  redactProxyUrl
 } from "./types";
 
 const DEFAULT_TIMEOUT_MS = 90_000;
@@ -187,11 +189,22 @@ function toProviderError(status: number, detail: string): AiProviderError {
   return new AiProviderError("protocol", `Request rejected (HTTP ${status}).${suffix}`, { status });
 }
 
+/**
+ * Transport used to reach the provider. The Electron main process injects
+ * the `fetch` of an isolated per-provider session (configured with that
+ * provider's proxy); the web build and tests use the global fetch. Injecting
+ * it keeps this client free of Electron imports.
+ */
+export type ProviderFetch = (url: string, init?: RequestInit) => Promise<Response>;
+
+const defaultFetch: ProviderFetch = (url, init) => fetch(url, init);
+
 /** Runs a streaming chat completion, yielding text deltas, tool calls and a final event. */
 export async function* streamChatCompletion(
   config: AiProviderConfig,
   request: AiChatRequest,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  fetchFn: ProviderFetch = defaultFetch
 ): AsyncGenerator<AiStreamEvent> {
   if (!config.model?.trim()) {
     yield { type: "error", message: "No model configured for this AI provider." };
@@ -208,7 +221,7 @@ export async function* streamChatCompletion(
   const timeout = linkedController(signal, config.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   let response: Response;
   try {
-    response = await fetch(url, {
+    response = await fetchFn(url, {
       method: "POST",
       headers: headersFor(config),
       body: JSON.stringify(buildChatRequestBody(config, request, true)),
@@ -216,7 +229,7 @@ export async function* streamChatCompletion(
     });
   } catch (error) {
     timeout.dispose();
-    yield { type: "error", message: classifyFetchError(error, timeout) };
+    yield { type: "error", message: proxyAwareError(config, error, timeout) };
     return;
   }
 
@@ -329,7 +342,7 @@ export async function* streamChatCompletion(
     if (error instanceof AiProviderError) {
       yield { type: "error", message: error.message };
     } else {
-      yield { type: "error", message: classifyFetchError(error, timeout) };
+      yield { type: "error", message: proxyAwareError(config, error, timeout) };
     }
   } finally {
     timeout.dispose();
@@ -367,6 +380,72 @@ function normalizeToolCalls(calls: WireToolCall[]): AiToolCall[] {
   });
 }
 
+/**
+ * Collects the net-error codes/messages from an error and its `cause` chain
+ * (Electron/Chromium session fetch failures surface codes such as
+ * ERR_PROXY_CONNECTION_FAILED either on the Error or nested under `cause`).
+ * Returns upper-cased text for pattern matching; contains no credentials.
+ */
+function errorDetailText(error: unknown): string {
+  const parts: string[] = [];
+  let current: unknown = error;
+  for (let depth = 0; depth < 5 && current != null; depth++) {
+    if (current instanceof Error) {
+      parts.push(current.name, current.message);
+      const withCode = current as Error & { code?: unknown; cause?: unknown };
+      if (typeof withCode.code === "string") parts.push(withCode.code);
+      current = withCode.cause;
+    } else {
+      parts.push(String(current));
+      break;
+    }
+  }
+  return parts.join(" ").toUpperCase();
+}
+
+/**
+ * When a proxy is configured, a transport failure is reported as a proxy
+ * problem (with the redacted proxy URL) - the request is never silently
+ * retried directly, so the user learns their proxy is down instead of
+ * getting a confusing timeout against a blocked endpoint. The message is
+ * scrubbed of the configured proxy password just in case an underlying
+ * stack error echoed it, and API keys / auth headers are never included.
+ */
+function proxyAwareError(
+  config: AiProviderConfig,
+  error: unknown,
+  timeout: { timedOut(): boolean; cancelled(): boolean }
+): string {
+  const base = classifyFetchError(error, timeout);
+  const proxy = redactProxyUrl(config.proxyUrl);
+  if (!proxy || timeout.cancelled()) return base;
+  if (timeout.timedOut()) {
+    return `The request timed out through the configured proxy ${proxy}. Check that the proxy is running and reachable.`;
+  }
+  const detail = errorDetailText(error);
+  let message: string;
+  if (/407|PROXY AUTHENTICATION|ERR_PROXY_AUTH|AUTHENTICATION FAILED/.test(detail)) {
+    message = `The configured proxy ${proxy} rejected the request (proxy authentication failed). Check the proxy credentials saved for this provider - for SOCKS proxies note that the desktop stack only supports unauthenticated SOCKS.`;
+  } else if (/ERR_PROXY_CONNECTION_FAILED|ERR_TUNNEL_CONNECTION_FAILED|ERR_SOCKS_CONNECTION_FAILED|ERR_PROXY|PROXY CONNECTION/.test(detail)) {
+    message = `Could not connect through the configured proxy ${proxy}. Check that the proxy is running and reachable at ${proxy}.`;
+  } else if (/ECONNREFUSED|CONNECTION REFUSED/.test(detail)) {
+    message = `Connection refused through the configured proxy ${proxy}. Is the proxy running at ${proxy}?`;
+  } else {
+    message = `Could not reach the AI provider through the configured proxy ${proxy}: ${base}`;
+  }
+  // Defence in depth: never let a credential ride along in an error string.
+  try {
+    const parsed = parseProxyUrl(config.proxyUrl ?? "");
+    if (parsed.password) message = message.split(parsed.password).join("***");
+    if (parsed.username && parsed.password) {
+      message = message.split(`${parsed.username}:${parsed.password}`).join("***");
+    }
+  } catch {
+    /* unparseable proxy URL - message already only contains the redacted form */
+  }
+  return message;
+}
+
 function classifyFetchError(error: unknown, timeout: { timedOut(): boolean; cancelled(): boolean }): string {
   if (timeout.cancelled()) return "Request cancelled.";
   if (timeout.timedOut()) return "The AI provider did not respond in time (request timed out).";
@@ -388,7 +467,8 @@ function describeUnknown(error: unknown): string {
  */
 export async function testProviderConnection(
   config: AiProviderConfig,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  fetchFn: ProviderFetch = defaultFetch
 ): Promise<AiConnectionTestResult> {
   const started = Date.now();
   for await (const event of streamChatCompletion(
@@ -399,7 +479,8 @@ export async function testProviderConnection(
       maxTokens: 24,
       temperature: 0
     },
-    signal
+    signal,
+    fetchFn
   )) {
     if (event.type === "error") return { ok: false, message: event.message };
     if (event.type === "text-delta") {

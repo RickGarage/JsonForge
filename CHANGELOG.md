@@ -6,6 +6,95 @@ All notable changes to this project are documented here. Format based on
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-21
+
+JsonForge is now **AI-first**: the app opens on an Agent Workspace where the
+chat is the primary surface - with or without a project open. The agent gained
+full, typed control of the application (project lifecycle, templates, presets,
+bindings, textures, file import/export via native dialogs, world installs,
+canvas control) on top of the existing element tools.
+
+### Added
+
+* **Agent Workspace startup screen**. On launch (fresh install, no project, or
+  returning user) the user lands in the AI Workspace: "What are we building
+  today?" hero, working chat with streaming, provider/model selector, proxy and
+  connection indicators, conversation history with session switching, stop
+  generation, collapsible execution timeline (real tool steps, no fake
+  percentages), recent projects, shared-template project creation, the classic
+  welcome screen one click away, and AI settings. Creating/opening a project
+  switches to the editor automatically; the conversation stays docked beside
+  the Canvas and project close returns to the workspace.
+* **Full application control for the agent**. A unified capability registry
+  (`get_app_capabilities`) discovered from the real app metadata (element
+  schemas, templates, presets, textures, bindings, export formats, tool list),
+  ~25 new typed tools: project create/open/save/save-as/rename/close/recent,
+  JSON UI + `.jfproject` import through native file dialogs, exports to disk
+  (JSON UI, `.jfproject`, `.mcaddon`, `.mcpack`), world listing and addon
+  install, preset apply, binding create/modify/remove, texture
+  import/assign/remove, canvas zoom/grid/selection/alignment, project
+  validation, and controlled user notification. No shell/eval/unrestricted
+  filesystem tools; destructive operations keep approval prompts, and one user
+  task remains one Undo transaction.
+* **Shared template registry**. `TemplateRegistry` is now the single source for
+  the welcome screen and the agent (blank, server form, dialog, list,
+  scoreboard sidebar, stats menu, HUD overlay). The agent can instantiate the
+  real Scoreboard Sidebar/HUD templates, then inspect, edit, bind, validate and
+  export them like any human-built project.
+* **Application-aware agent**. The system prompt and a compact application
+  digest are built from the live registries (templates, element types,
+  tools), so vague requests are planned and executed autonomously with real
+  tools instead of manual steps.
+* **Per-provider proxy support** (direct/system/HTTP/HTTPS/SOCKS5, e.g.
+  `socks5://127.0.0.1:20170`). Each provider gets an isolated Electron session
+  in the main process; `setProxy()` is awaited before any request is issued
+  (configuration failures reject loudly and no traffic is sent), changes are
+  serialised per provider with pooled connections closed, and chat streaming,
+  tool loops, connection tests and cancellation all run through that session.
+  `session.fetch()` proxying is verified in the packaged-app smoke tests
+  against a real local SOCKS5 server (streaming, tool calls, cancellation,
+  config change, provider isolation, dead-proxy = zero direct requests).
+  Chromium's SOCKS stack is unauthenticated, so authenticated SOCKS URLs are
+  rejected with a clear message instead of being silently downgraded; HTTP/
+  HTTPS proxy credentials are handled by a per-provider loopback auth
+  bridge in the main process (Chromium cannot authenticate main-process
+  `session.fetch()` requests - credentials in proxy rules are rejected
+  and Electron's `login` event does not answer those challenges), with
+  per-provider conflict detection (two providers sharing an endpoint with
+  different credentials are refused rather than risking mixed-up secrets).
+  Explicitly configured proxies also carry loopback targets
+  (`<-loopback>` removes Chromium's implicit loopback bypass).
+  Proxy passwords are encrypted with `safeStorage` like API keys and never
+  shown unredacted. A failed proxy produces a clear error - never a silent
+  direct fallback. The web build cannot route through a proxy (the browser
+  controls networking) and explains this in settings while keeping the
+  configuration.
+* **Notification center**. In-app bell with unread badge, history with
+  timestamps and categories, mark read/all-read/clear, and preferences
+  (native notifications on/off, all vs important-only). Agent lifecycle events
+  (started, progress milestones, approval needed, completed, failed, export
+  and provider failures) notify without per-tool spam (rate-limited and
+  de-duplicated). Electron shows real desktop notifications (Linux Mint/XFCE,
+  Windows, macOS) via the main process; clicking one foregrounds JsonForge and
+  opens the related conversation/task. The web build falls back to browser
+  notifications or silently to the in-app center.
+* Tests: 203 tests (up from 127) including generic injectable-transport
+  SOCKS5 tests (a Node test double, clearly labelled as not the Electron
+  stack), Electron session-pool unit tests with a mocked session, and
+  packaged-app smoke checks that drive the real Chromium SOCKS5/HTTP-proxy
+  path, plus the mandatory
+  fresh-start Score HUD end-to-end scenario, capability/template registry
+  checks, lifecycle/preset/canvas/file/world/notification coverage, and
+  React workspace/notification-center UI tests. No paid credentials needed.
+
+### Changed
+
+* The classic welcome screen is integrated into the Agent Workspace instead of
+  being the no-project landing page; `AgentPanel` is now a thin docked wrapper
+  around the shared `AgentChat` component used by both surfaces.
+* jsdom test environments are now selected per file (`@vitest-environment`),
+  fixing the previously non-matching environment globs.
+
 ## [0.3.0] - 2026-12-21
 
 ### Added

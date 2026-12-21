@@ -7,7 +7,10 @@ import { create } from "zustand";
 import { ProjectController } from "../core/ai/ProjectController";
 import { ToolRegistry } from "../core/ai/tools/ToolRegistry";
 import { createBuiltinTools } from "../core/ai/tools/BuiltinTools";
-import { AgentService, AgentSettings, AgentSnapshot } from "../core/ai/AgentService";
+import { AgentService, AgentSettings, AgentSnapshot, AgentLifecycleEvent } from "../core/ai/AgentService";
+import { Container } from "../core/di/Container";
+import { ServiceRegistry } from "../core/base/ServiceRegistry";
+import { NotificationService } from "../core/notifications/NotificationService";
 import { AiCredentialBridge, AiProviderInput } from "../core/ai/AiCredentialBridge";
 import { summarizeToolResult } from "../core/ai/toolSummaries";
 import {
@@ -25,10 +28,73 @@ export const projectController = new ProjectController();
 if (toolRegistry.list().length === 0) {
   toolRegistry.registerAll(createBuiltinTools(projectController));
 }
+// Capability discovery reports the tools that are actually registered.
+projectController.setToolNamesProvider(() => toolRegistry.names());
+
+/** Routes agent lifecycle events to the notification center (task-level
+ *  only - never per tool call, except exports and approval requests). */
+function routeAgentEvent(event: AgentLifecycleEvent): void {
+  try {
+    if (!ServiceRegistry.get().has(NotificationService.NAME)) return;
+    const notifications = Container.resolve<NotificationService>(NotificationService.NAME);
+    const sessionId = event.sessionId || undefined;
+    switch (event.type) {
+      case "started":
+        notifications.notify({
+          category: "agent",
+          title: "Agent task started",
+          body: event.label,
+          sessionId,
+          fromAgent: true
+        });
+        break;
+      case "completed":
+        notifications.notify({
+          category: "agent",
+          title: "Agent task completed",
+          body: `${event.label} — ${event.toolCount} tool call${event.toolCount === 1 ? "" : "s"}`,
+          sessionId,
+          important: true,
+          fromAgent: true
+        });
+        break;
+      case "failed":
+        notifications.notify({
+          category: "error",
+          title: "Agent task failed",
+          body: event.message,
+          sessionId,
+          fromAgent: true
+        });
+        break;
+      case "approval-requested":
+        notifications.notify({
+          category: "approval",
+          title: event.destructive ? "Approval needed for a destructive operation" : "Approval needed",
+          body: `${event.name} is waiting for your decision.`,
+          sessionId
+        });
+        break;
+      case "milestone":
+        notifications.notify({
+          category: "export",
+          title: "Export completed",
+          body: event.summary ?? event.name,
+          sessionId,
+          important: true,
+          fromAgent: true
+        });
+        break;
+    }
+  } catch {
+    /* notifications are best-effort */
+  }
+}
 
 export const agentService = new AgentService({
   transport: (providerId, request, signal) => aiBridge.chat(providerId, request, signal),
   registry: toolRegistry,
+  onEvent: routeAgentEvent,
   // One user request = one history transaction: every tool call it makes is
   // recorded into the same composite command, so one Undo reverts the task.
   onTaskStart: (runId, label) => projectController.beginTask(runId, label),
