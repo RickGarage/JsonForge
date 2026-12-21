@@ -154,3 +154,56 @@ put `{score:objective}` in its text to print a live score.
 
 Use **`.jfproject`** (File > Save). It is one file holding the element tree,
 the bindings and every texture, so it opens anywhere with nothing missing.
+
+## Using the AI Agent
+
+The **Agent** panel is a dockable assistant (right side of the default layout,
+or via the **AI** menu) that edits the open project for you. It works through
+a fixed set of 29 validated tools that call the same services the UI uses:
+create / update / delete / duplicate / reorder elements, set properties and
+bindings, add textures, rename and configure the project, query the hierarchy,
+render JSON UI, serialise the `.jfproject` or build an addon archive, and undo
+or redo. Every tool argument is checked against its JSON schema before it
+runs. It has no shell, no arbitrary JavaScript and no filesystem access - the
+export tools return their payload (text or base64 archive) to the caller, and
+saving to disk is still done by you through File > Save / Export.
+
+### Configuring a provider
+
+Open **AI > Settings...** (or the gear in the Agent panel):
+
+| Field    | Notes                                                              |
+| -------- | ------------------------------------------------------------------ |
+| Name     | A label for this configuration (e.g. "Local Ollama")               |
+| Base URL | Any OpenAI-compatible chat-completions root, e.g.<br>`https://api.openai.com/v1`, `https://openrouter.ai/api/v1`,<br>`http://localhost:11434/v1` (Ollama), `http://localhost:1234/v1` (LM Studio) |
+| Model    | The model id your endpoint expects, e.g. `gpt-4o-mini`, `qwen2.5-coder` |
+| API key  | Sent as `Authorization: Bearer <key>`. Local endpoints may leave it empty. |
+
+Nothing is tied to one provider - any endpoint that implements
+`POST {baseUrl}/chat/completions` with streaming SSE and tool calls works.
+**Test connection** makes one small request to verify URL, model and key.
+
+### Where the key is stored
+
+On desktop (Electron), provider settings live in the main process
+(`app.getPath("userData")/ai-providers.json`) and the API key is encrypted
+with the OS keychain through Electron `safeStorage`. The renderer only ever
+receives metadata plus a boolean "key set"; the decrypted key is used in the
+main process when a request is forwarded. There is no plaintext fallback: if
+`safeStorage` is unavailable, the key is kept in the main process's memory for
+the current session only and never written to disk.
+
+In the browser build (no Electron), keys are also kept in memory for the
+current tab only and are lost when it closes. Only non-secret metadata (name,
+base URL, model, active id) is written to `localStorage`; no key is ever
+stored there.
+
+### Working with it
+
+1. Ask in plain language: *"Add a title bar button centered at the top that
+   says Shop"*. The agent calls tools; each mutation is one undo step, so
+   **Ctrl/Cmd+Z** reverts the last change it made.
+2. Tool calls and their arguments are shown in the conversation. Failures
+   (unknown element id, invalid property, rejected schema) are returned to the
+   model so it can retry.
+3. **Stop** aborts the current run; the conversation is kept.

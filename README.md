@@ -8,10 +8,10 @@
 
 <sub>Web + Electron · MIT licensed · open source</sub>
 
-![CI](https://github.com/jfbedrock/jsonforge/actions/workflows/ci.yml/badge.svg)
-![Release](https://github.com/jfbedrock/jsonforge/actions/workflows/release.yml/badge.svg)
-![License](https://img.shields.io/github/license/jfbedrock/jsonforge)
-![Node](https://img.shields.io/badge/node-%3E%3D20-339933)
+![CI](https://github.com/RickGarage/JsonForge/actions/workflows/ci.yml/badge.svg)
+![Release](https://github.com/RickGarage/JsonForge/actions/workflows/release.yml/badge.svg)
+![License](https://img.shields.io/github/license/RickGarage/JsonForge)
+![Node](https://img.shields.io/badge/node-%3E%3D22-339933)
 
 </div>
 
@@ -53,6 +53,14 @@ application via Electron, from a single codebase.
 - **Bindings editor** per element (`global`, `view`, `collection`,
   `collection_details`, `none`).
 - **Undo / Redo** command history.
+- **AI Agent panel** - a dockable assistant that edits the project through
+  validated, undoable tools (create/update/delete elements, set properties,
+  bindings, textures, projects, export) instead of free-form text. Any
+  OpenAI-compatible chat-completions endpoint works; configure provider,
+  model, base URL and API key in the **AI** menu. API keys are stored in the
+  Electron main process via the OS keychain (`safeStorage`), never sent to or
+  read by the renderer; in the browser build keys live in `sessionStorage`
+  only. The agent has no arbitrary JS, shell or filesystem tools.
 - **Native installer** on Windows (NSIS + portable), macOS (DMG), Linux
   (AppImage + deb). Desktop and Start Menu shortcuts.
 
@@ -64,8 +72,8 @@ trip: draw a screen, wire live values, export a pack, load it in Minecraft.
 ## Quick start
 
 ```bash
-git clone https://github.com/jfbedrock/jsonforge
-cd jsonforge
+git clone https://github.com/RickGarage/JsonForge
+cd JsonForge
 npm install
 
 npm run dev               # web at http://localhost:5173
@@ -80,6 +88,14 @@ npm run build:electron    # bundles desktop installer in installer/
 ```
 
 Outputs land in `installer/` (NSIS setup, portable .exe, DMG, AppImage, deb).
+Linux artifacts are named `JsonForge-<version>-linux-x64.AppImage` and
+`JsonForge-<version>-linux-x64.deb`; the package installs `/usr/bin/jsonforge`,
+a freedesktop `.desktop` entry (with `StartupWMClass=JsonForge`) and registers
+`.jfproject` via `application/x-jsonforge-project`. It depends on standard
+GTK 3 / NSS / X11 / secret-service libraries and works on any X11 or Xfce
+desktop (Linux Mint Xfce included) - no GNOME or KDE requirement.
+
+Tests: `npm test` (Vitest, 101 tests across node and jsdom environments).
 
 ## File formats
 
@@ -121,21 +137,26 @@ src/core/
 └── services/     Platform, Persistence (IndexedDB), Project, Selection,
                   History, Texture, Binding, Preset, Keyboard, File, AutoSave
 
+src/core/ai/     AgentService, AiProviderClient (streaming SSE),
+│                 AiCredentialBridge, PromptBuilder, ToolRegistry,
+│                 BuiltinTools (29 validated tools), ProjectController
 src/platform/    PlatformBridge interface + Web + Electron implementations
-src/state/       Zustand stores (editor, project)
+src/state/       Zustand stores (editor, project, agent)
 src/ui/
 ├── layout/      MenuBar, StatusBar, DockLayout
 ├── panels/      Toolbox, Hierarchy, Canvas, Properties, Textures,
-│                Bindings, JsonPreview, History
+│                Bindings, JsonPreview, History, AgentPanel
 ├── canvas/      anchorMath, ElementRenderer, SelectionOverlay
 ├── properties/  PropertyField router + 10 typed fields
-├── modals/      ModalShell, NewProject, Settings, About
+├── modals/      ModalShell, NewProject, Settings, About, AiSettingsModal
 ├── welcome/     WelcomeScreen (sidebar + templates + recents)
 └── icons/       Lucide icon registry per element type
 
 electron/
 ├── main.ts      BrowserWindow, single-instance, file-association
-└── preload.ts   Exposes window.jsonforge contextBridge
+├── preload.ts   Exposes window.jsonforge contextBridge
+├── AiBridge.ts  IPC handlers for AI providers (keys stay in main)
+└── ai/AiProviderStore.ts  safeStorage-encrypted provider config store
 
 build/icons/    Platform icon resources (consumed by electron-builder)
 installer/      Generated installers (gitignored except README)

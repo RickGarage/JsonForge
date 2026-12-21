@@ -42,6 +42,7 @@ export type MenuChannel =
   | "menu:undo"
   | "menu:redo"
   | "menu:settings"
+  | "menu:aiSettings"
   | "menu:about";
 
 export interface FileFilter {

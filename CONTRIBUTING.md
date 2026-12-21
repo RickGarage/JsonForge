@@ -6,7 +6,7 @@ need to start landing changes.
 ## Quick start
 
 ```bash
-git clone https://github.com/jfbedrock/jsonforge
+git clone https://github.com/RickGarage/JsonForge
 cd jsonforge
 npm install
 npm run dev              # web at http://localhost:5173

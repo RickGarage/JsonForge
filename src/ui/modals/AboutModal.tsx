@@ -16,7 +16,7 @@ export function AboutModal({ open, onClose }: Props) {
         <ul>
           <li>10 element types (panel, stack, collection, scrolling, image, label, button, input, toggle, custom)</li>
           <li>Made by JsonForge Developer Team</li>
-          <li>github.com/jfbedrock/jsonforge</li>
+          <li>github.com/RickGarage/JsonForge</li>
         </ul>
       </div>
     </ModalShell>

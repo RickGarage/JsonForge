@@ -10,6 +10,8 @@ import { PropertiesPanel } from "./ui/panels/PropertiesPanel";
 import { TexturesPanel } from "./ui/panels/TexturesPanel";
 import { BindingsPanel } from "./ui/panels/BindingsPanel";
 import { JsonPreviewPanel } from "./ui/panels/JsonPreviewPanel";
+import { AgentPanel } from "./ui/panels/AgentPanel";
+import { AiSettingsModal } from "./ui/modals/AiSettingsModal";
 import { NewProjectModal } from "./ui/modals/NewProjectModal";
 import { SettingsModal } from "./ui/modals/SettingsModal";
 import { AboutModal } from "./ui/modals/AboutModal";
@@ -33,35 +35,44 @@ function countElements(node: ElementNode): number {
 }
 
 const DEFAULT_LAYOUT: DockNode = {
+  type: "split",
   direction: "row",
-  first: {
-    direction: "column",
-    first: "toolbox",
-    second: "hierarchy",
-    splitPercentage: 38
-  },
-  second: {
-    direction: "row",
-    first: {
+  splitPercentages: [18, 82],
+  children: [
+    {
+      type: "split",
       direction: "column",
-      first: "canvas",
-      second: "json",
-      splitPercentage: 68
+      splitPercentages: [38, 62],
+      children: ["toolbox", "hierarchy"]
     },
-    second: {
-      direction: "column",
-      first: "properties",
-      second: {
-        direction: "column",
-        first: "textures",
-        second: "bindings",
-        splitPercentage: 40
-      },
-      splitPercentage: 55
-    },
-    splitPercentage: 72
-  },
-  splitPercentage: 18
+    {
+      type: "split",
+      direction: "row",
+      splitPercentages: [72, 28],
+      children: [
+        {
+          type: "split",
+          direction: "column",
+          splitPercentages: [68, 32],
+          children: [
+            {
+              type: "split",
+              direction: "row",
+              splitPercentages: [72, 28],
+              children: ["canvas", "json"]
+            },
+            "agent"
+          ]
+        },
+        {
+          type: "split",
+          direction: "column",
+          splitPercentages: [55, 25, 20],
+          children: ["properties", "textures", "bindings"]
+        }
+      ]
+    }
+  ]
 };
 
 export function App() {
@@ -77,6 +88,7 @@ export function App() {
 
   const [showNewProject, setShowNewProject] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showAiSettings, setShowAiSettings] = useState(false);
   const [showAbout, setShowAbout] = useState(false);
   const [showExportAddon, setShowExportAddon] = useState(false);
   const [layout, setLayout] = useState<DockNode | null>(DEFAULT_LAYOUT);
@@ -149,6 +161,7 @@ export function App() {
     const offs = [
       bridge.onMenu("menu:newProject", () => setShowNewProject(true)),
       bridge.onMenu("menu:settings", () => setShowSettings(true)),
+      bridge.onMenu("menu:aiSettings", () => setShowAiSettings(true)),
       bridge.onMenu("menu:about", () => setShowAbout(true)),
       bridge.onMenu("menu:undo", () => Container.resolve<HistoryService>(HistoryService.NAME).undo()),
       bridge.onMenu("menu:redo", () => Container.resolve<HistoryService>(HistoryService.NAME).redo())
@@ -248,7 +261,8 @@ export function App() {
       properties: { title: "Properties", content: <PropertiesPanel /> },
       textures: { title: "Textures", content: <TexturesPanel /> },
       bindings: { title: "Bindings", content: <BindingsPanel /> },
-      json: { title: "JSON UI", content: <JsonPreviewPanel /> }
+      json: { title: "JSON UI", content: <JsonPreviewPanel /> },
+      agent: { title: "AI Agent", content: <AgentPanel onOpenSettings={() => setShowAiSettings(true)} /> }
     }),
     []
   );
@@ -270,6 +284,7 @@ export function App() {
           }}
         />
         <SettingsModal open={showSettings} onClose={() => setShowSettings(false)} />
+        <AiSettingsModal open={showAiSettings} onClose={() => setShowAiSettings(false)} />
         <AboutModal open={showAbout} onClose={() => setShowAbout(false)} />
       </div>
     );
@@ -279,6 +294,7 @@ export function App() {
     <div className="jf-app">
       <MenuBar
         onShowSettings={() => setShowSettings(true)}
+        onShowAiSettings={() => setShowAiSettings(true)}
         onShowAbout={() => setShowAbout(true)}
         onShowNewProject={() => setShowNewProject(true)}
         onShowExportAddon={() => setShowExportAddon(true)}
@@ -290,6 +306,7 @@ export function App() {
       <StatusBar />
       <NewProjectModal open={showNewProject} onClose={() => setShowNewProject(false)} />
       <SettingsModal open={showSettings} onClose={() => setShowSettings(false)} />
+      <AiSettingsModal open={showAiSettings} onClose={() => setShowAiSettings(false)} />
       <AboutModal open={showAbout} onClose={() => setShowAbout(false)} />
       <ExportAddonModal open={showExportAddon} onClose={() => setShowExportAddon(false)} />
     </div>

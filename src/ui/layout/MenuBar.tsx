@@ -9,9 +9,11 @@ import { JsonUiExporter } from "../../core/io/JsonUiExporter";
 import { JsonUiImporter } from "../../core/io/JsonUiImporter";
 import { ProjectSerializer } from "../../core/io/ProjectSerializer";
 import { JfProjectFormat } from "../../core/io/JfProjectFormat";
+import { useAgentStore } from "../../state/agentStore";
 
 interface Props {
   onShowSettings(): void;
+  onShowAiSettings(): void;
   onShowAbout(): void;
   onShowNewProject(): void;
   onShowExportAddon(): void;
@@ -23,7 +25,14 @@ interface MenuDef {
   items: Array<{ label: string; shortcut?: string; action(): void } | { separator: true }>;
 }
 
-export function MenuBar({ onShowSettings, onShowAbout, onShowNewProject, onShowExportAddon, onCloseProject }: Props) {
+export function MenuBar({
+  onShowSettings,
+  onShowAiSettings,
+  onShowAbout,
+  onShowNewProject,
+  onShowExportAddon,
+  onCloseProject
+}: Props) {
   const namespace = useProjectStore(s => s.namespace);
   const dirty = useProjectStore(s => s.dirty);
   const rootName = useProjectStore(s => s.rootName);
@@ -68,12 +77,21 @@ export function MenuBar({ onShowSettings, onShowAbout, onShowNewProject, onShowE
     ]
   };
 
+  const ai: MenuDef = {
+    label: "AI",
+    items: [
+      { label: "AI Provider Settings...", action: onShowAiSettings },
+      { label: "New Conversation", action: () => useAgentStore.getState().newConversation() },
+      { label: "Clear Conversation", action: () => useAgentStore.getState().clearConversation() }
+    ]
+  };
+
   const help: MenuDef = {
     label: "Help",
     items: [{ label: "About JsonForge", action: onShowAbout }]
   };
 
-  const menus: MenuDef[] = [file, edit, help];
+  const menus: MenuDef[] = [file, edit, ai, help];
 
   return (
     <div className="jf-menubar" ref={wrapperRef}>

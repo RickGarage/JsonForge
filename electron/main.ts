@@ -1,13 +1,318 @@
 import { app, BrowserWindow, ipcMain, dialog, Menu, shell } from "electron";
 import { fileURLToPath } from "node:url";
 import { dirname, extname, join } from "node:path";
-import { readFile, writeFile, mkdir, readdir, stat, rm } from "node:fs/promises";
+import { readFile, writeFile, mkdir, readdir, stat, rm, access } from "node:fs/promises";
 import { homedir } from "node:os";
+import { createServer } from "node:http";
 import { DiscordRpcManager, DiscordActivityState } from "./DiscordRpcManager";
 import { AutoUpdaterManager } from "./AutoUpdaterManager";
+import { AiBridge } from "./AiBridge";
+import { AiProviderStore } from "./ai/AiProviderStore";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const isDev = !app.isPackaged;
+
+/**
+ * Headless self-test mode (`jsonforge --smoke-test`). Used by CI and by the
+ * Linux packaging verification to prove the packaged app boots, renders the
+ * shell, wires the preload bridge, initialises AI provider storage and runs
+ * a full AI agent task (mock OpenAI-compatible server -> IPC streaming ->
+ * tool execution -> per-task undo/redo) inside the real renderer.
+ * Prints one line `JF_SMOKE_RESULT {...}` and exits 0 (pass) or 1 (fail).
+ */
+const SMOKE_MODE = process.argv.includes("--smoke-test");
+
+interface SmokeCheck {
+  name: string;
+  ok: boolean;
+  detail?: string;
+}
+
+
+// ---------------------------------------------------------------------------
+// Mock OpenAI-compatible streaming server for the smoke test.
+//
+// Speaks just enough of the chat-completions SSE protocol for the agent loop:
+// the first request gets an `add_element` tool call (panel), the second gets
+// another `add_element` (label inside the panel, using the id from the tool
+// result), and the third gets a final text answer.
+// ---------------------------------------------------------------------------
+
+interface MockAiServer {
+  baseUrl: string;
+  close(): Promise<void>;
+}
+
+function sseChunk(payload: unknown): string {
+  return `data: ${JSON.stringify(payload)}\n\n`;
+}
+
+function mockToolCallChunk(callId: string, name: string, args: Record<string, unknown>): string {
+  return sseChunk({
+    id: "chatcmpl-smoke",
+    object: "chat.completion.chunk",
+    created: 0,
+    model: "smoke-model",
+    choices: [
+      {
+        index: 0,
+        delta: {
+          tool_calls: [
+            { index: 0, id: callId, type: "function", function: { name, arguments: JSON.stringify(args) } }
+          ]
+        },
+        finish_reason: null
+      }
+    ]
+  });
+}
+
+function mockTextChunk(text: string): string {
+  return sseChunk({
+    id: "chatcmpl-smoke",
+    object: "chat.completion.chunk",
+    created: 0,
+    model: "smoke-model",
+    choices: [{ index: 0, delta: { content: text }, finish_reason: "stop" }]
+  });
+}
+
+async function startMockAiServer(): Promise<MockAiServer> {
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", chunk => chunks.push(chunk as Buffer));
+    req.on("end", () => {
+      let toolResults = 0;
+      let panelId: string | null = null;
+      try {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          messages?: Array<{ role?: string; content?: unknown }>;
+        };
+        for (const message of body.messages ?? []) {
+          if (message.role !== "tool") continue;
+          toolResults += 1;
+          if (typeof message.content === "string") {
+            try {
+              const parsed = JSON.parse(message.content) as { result?: { id?: string } };
+              if (parsed.result?.id) panelId = parsed.result.id;
+            } catch {
+              /* not a JSON tool result */
+            }
+          }
+        }
+      } catch {
+        /* malformed body - fall through to the final text answer */
+      }
+
+      res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+      if (toolResults === 0) {
+        res.end(
+          mockToolCallChunk("call_smoke_1", "add_element", {
+            typeId: "panel",
+            name: "smoke_panel",
+            properties: { size: [300, 200] }
+          }) + "data: [DONE]\n\n"
+        );
+      } else if (toolResults === 1) {
+        res.end(
+          mockToolCallChunk("call_smoke_2", "add_element", {
+            typeId: "label",
+            name: "smoke_label",
+            ...(panelId ? { parentId: panelId } : {}),
+            properties: { text: "Smoke" }
+          }) + "data: [DONE]\n\n"
+        );
+      } else {
+        res.end(mockTextChunk("Smoke task complete.") + "data: [DONE]\n\n");
+      }
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  return {
+    baseUrl: `http://127.0.0.1:${port}/v1`,
+    close: () =>
+      new Promise<void>(resolve => {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      })
+  };
+}
+
+class SmokeRunner {
+  public async run(window: BrowserWindow, aiStore: AiProviderStore): Promise<number> {
+    const checks: SmokeCheck[] = [];
+    const add = (name: string, ok: boolean, detail?: string): void => {
+      checks.push({ name, ok, detail });
+    };
+
+    try {
+      add("platform", true, `${process.platform}/${process.arch}`);
+      add("packaged", app.isPackaged, app.isPackaged ? app.getVersion() : "dev");
+      add("electron-version", true, process.versions.electron);
+
+      // Preload bridge is exposed in the renderer.
+      const bridge = (await window.webContents.executeJavaScript(
+        `JSON.stringify({ hasBridge: Boolean(window.jsonforge), ai: typeof window.jsonforge?.ai?.getState === "function", fs: typeof window.jsonforge?.fs?.readFile === "function" })`
+      )) as string;
+      const bridgeInfo = JSON.parse(bridge) as { hasBridge: boolean; ai: boolean; fs: boolean };
+      add("preload-bridge", bridgeInfo.hasBridge && bridgeInfo.ai, bridge);
+
+      // The React app rendered its shell.
+      const dom = (await window.webContents.executeJavaScript(
+        `JSON.stringify({ app: Boolean(document.querySelector(".jf-app")), menubar: Boolean(document.querySelector(".jf-menubar")), text: (document.body.innerText || "").slice(0, 200) })`
+      )) as string;
+      const domInfo = JSON.parse(dom) as { app: boolean; menubar: boolean; text: string };
+      add("renderer-shell", domInfo.app, domInfo.text.slice(0, 60));
+      add("renderer-menubar", domInfo.menubar || /JsonForge|File|Edit/i.test(domInfo.text), domInfo.text.slice(0, 60));
+
+      // The AI bridge answers IPC and never returns the API key.
+      const state = aiStore.state();
+      add("ai-store-state", typeof state.credentialStorage === "string", `${state.credentialStorage}/${state.storageBackend}`);
+
+      const saved = await aiStore.save({
+        name: "smoke",
+        baseUrl: "http://127.0.0.1:1/v1",
+        model: "smoke-model",
+        apiKey: "smoke-secret-key"
+      });
+      const serialized = JSON.stringify(saved);
+      add("ai-key-not-in-info", saved.hasApiKey && !serialized.includes("smoke-secret-key"), `secure=${saved.secure}`);
+      add("ai-key-readable-main", aiStore.get(saved.id)?.apiKey === "smoke-secret-key");
+      await aiStore.remove(saved.id);
+
+      // Bundled icons exist next to the app resources.
+      const iconFile = join(process.resourcesPath ?? __dirname, "icons", "png", "512x512.png");
+      let iconOk = false;
+      try {
+        await access(iconFile);
+        iconOk = true;
+      } catch {
+        iconOk = false;
+      }
+      add("icon-resource", iconOk, iconFile);
+
+      // Renderer IPC round-trip through the real preload API.
+      const ipcResult = (await window.webContents.executeJavaScript(
+        `window.jsonforge.ai.getState().then(s => JSON.stringify({ ok: true, storage: s.credentialStorage })).catch(e => JSON.stringify({ ok: false, error: String(e) }))`
+      )) as string;
+      const ipc = JSON.parse(ipcResult) as { ok: boolean; storage?: string; error?: string };
+      add("ai-ipc-roundtrip", ipc.ok, ipc.storage ?? ipc.error);
+
+      // Full AI agent loop inside the packaged app: a mock OpenAI-compatible
+      // server streams tool calls over real IPC, the renderer executes them
+      // against the project, and one Undo/Redo reverts/restores the task.
+      let mock: MockAiServer | null = null;
+      let agentProviderId: string | null = null;
+      try {
+        mock = await startMockAiServer();
+        const agentProvider = await aiStore.save({
+          name: "smoke-agent",
+          baseUrl: mock.baseUrl,
+          model: "smoke-model",
+          apiKey: "smoke-agent-key"
+        });
+        agentProviderId = agentProvider.id;
+
+        const driver = `(async () => {
+          const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+          const out = { ok: false, stage: "boot", detail: "", afterTask: [], afterUndo: [], afterRedo: [] };
+          try {
+            for (let i = 0; i < 100 && !window.__jfSmoke; i++) await sleep(100);
+            const smoke = window.__jfSmoke;
+            if (!smoke) { out.stage = "hook"; out.detail = "window.__jfSmoke missing"; return JSON.stringify(out); }
+            const { Container, useAgentStore, agentService, projectController, HistoryService } = smoke;
+
+            out.stage = "create-project";
+            projectController.createProject("Smoke Project", "smoke_ns", "blank");
+
+            out.stage = "init-store";
+            await useAgentStore.getState().init();
+            await useAgentStore.getState().selectProvider(${JSON.stringify(agentProviderId)});
+
+            out.stage = "send";
+            await useAgentStore.getState().send("Add a panel named smoke_panel with a label named smoke_label inside it.");
+
+            out.stage = "wait-idle";
+            for (let i = 0; i < 300; i++) {
+              const snap = agentService.getSnapshot();
+              if (snap.status === "idle") break;
+              if (i === 299) { out.detail = "agent never went idle: " + JSON.stringify({ status: snap.status, error: snap.error }); return JSON.stringify(out); }
+              await sleep(100);
+            }
+
+            const names = () => {
+              const tree = projectController.getProjectTree();
+              const found = [];
+              const walk = node => { if (!node) return; found.push(node.name); (node.children || []).forEach(walk); };
+              walk(tree.tree);
+              return found;
+            };
+
+            out.stage = "check-task";
+            out.afterTask = names();
+            if (!out.afterTask.includes("smoke_panel") || !out.afterTask.includes("smoke_label")) {
+              out.detail = "elements missing after task: " + out.afterTask.join(",");
+              return JSON.stringify(out);
+            }
+
+            out.stage = "undo";
+            Container.resolve(HistoryService.NAME).undo();
+            out.afterUndo = names();
+            if (out.afterUndo.includes("smoke_panel") || out.afterUndo.includes("smoke_label")) {
+              out.detail = "elements still present after undo: " + out.afterUndo.join(",");
+              return JSON.stringify(out);
+            }
+
+            out.stage = "redo";
+            Container.resolve(HistoryService.NAME).redo();
+            out.afterRedo = names();
+            if (!out.afterRedo.includes("smoke_panel") || !out.afterRedo.includes("smoke_label")) {
+              out.detail = "elements missing after redo: " + out.afterRedo.join(",");
+              return JSON.stringify(out);
+            }
+
+            out.ok = true;
+            out.stage = "done";
+          } catch (error) {
+            out.detail = String(error && error.stack ? error.stack : error);
+          }
+          return JSON.stringify(out);
+        })()`;
+        const raw = (await window.webContents.executeJavaScript(driver)) as string;
+        const result = JSON.parse(raw) as {
+          ok: boolean;
+          stage: string;
+          detail?: string;
+          afterTask?: string[];
+          afterUndo?: string[];
+          afterRedo?: string[];
+        };
+        add("agent-e2e-task", result.ok, result.detail || result.stage);
+        add("agent-e2e-undo", (result.afterUndo ?? []).indexOf("smoke_panel") === -1, (result.afterUndo ?? []).join(","));
+        add("agent-e2e-redo", (result.afterRedo ?? []).indexOf("smoke_panel") !== -1, (result.afterRedo ?? []).join(","));
+      } catch (error) {
+        add("agent-e2e", false, error instanceof Error ? error.message : String(error));
+      } finally {
+        if (agentProviderId) {
+          try {
+            await aiStore.remove(agentProviderId);
+          } catch {
+            /* best effort cleanup */
+          }
+        }
+        await mock?.close();
+      }
+    } catch (error) {
+      add("smoke-exception", false, error instanceof Error ? error.message : String(error));
+    }
+
+    const ok = checks.every(check => check.ok);
+    console.log(`JF_SMOKE_RESULT ${JSON.stringify({ ok, checks })}`);
+    return ok ? 0 : 1;
+  }
+}
 
 class PendingOpenQueue {
   private path: string | null = null;
@@ -60,7 +365,7 @@ class WindowManager {
       this.window.loadURL(process.env.VITE_DEV_SERVER_URL);
       this.window.webContents.openDevTools({ mode: "detach" });
     } else {
-      this.window.loadFile(join(__dirname, "..", "dist", "index.html"));
+      this.window.loadFile(join(__dirname, "..", "dist", "index.html"), SMOKE_MODE ? { query: { smoke: "1" } } : undefined);
     }
 
     this.window.webContents.on("did-finish-load", () => {
@@ -93,7 +398,7 @@ class WindowManager {
   private iconPath(): string | undefined {
     if (process.platform === "win32") return join(process.resourcesPath ?? __dirname, "icons", "icon.ico");
     if (process.platform === "darwin") return join(process.resourcesPath ?? __dirname, "icons", "icon.icns");
-    return join(process.resourcesPath ?? __dirname, "icons", "icon.png");
+    return join(process.resourcesPath ?? __dirname, "icons", "png", "512x512.png");
   }
 }
 
@@ -248,6 +553,12 @@ class AppMenu {
         ]
       },
       {
+        label: "AI",
+        submenu: [
+          { label: "AI Provider Settings...", click: () => window.webContents.send("menu:aiSettings") }
+        ]
+      },
+      {
         label: "View",
         submenu: [
           { role: "reload" },
@@ -297,12 +608,39 @@ class JsonForgeApp {
   private readonly appMenu = new AppMenu();
   private readonly discordRpc = new DiscordRpcManager();
   private readonly discordBridge = new DiscordBridge(this.discordRpc);
+  private readonly aiStore = new AiProviderStore();
+  private readonly aiBridge = new AiBridge(this.aiStore);
   private readonly updater = new AutoUpdaterManager();
 
   public bootstrap(): void {
     const gotLock = app.requestSingleInstanceLock();
     if (!gotLock) {
       app.quit();
+      return;
+    }
+
+    if (SMOKE_MODE) {
+      // Headless self-test: boot the real window, run the checks, exit with
+      // the result code. No updater, Discord RPC or menu needed.
+      app.whenReady().then(async () => {
+        try {
+          this.aiBridge.register();
+          const window = this.windowManager.create();
+          await new Promise<void>(resolve => {
+            if (!window.webContents.isLoading()) return resolve();
+            window.webContents.once("did-finish-load", () => resolve());
+          });
+          // Give React a moment to paint the shell.
+          await new Promise(resolve => setTimeout(resolve, 1200));
+          const code = await new SmokeRunner().run(window, this.aiStore);
+          app.exit(code);
+        } catch (error) {
+          console.log(
+            `JF_SMOKE_RESULT ${JSON.stringify({ ok: false, checks: [{ name: "smoke-boot", ok: false, detail: error instanceof Error ? error.message : String(error) }] })}`
+          );
+          app.exit(1);
+        }
+      });
       return;
     }
 
@@ -329,6 +667,7 @@ class JsonForgeApp {
       this.worldBridge.register();
       this.dialogBridge.register(() => this.windowManager.get());
       this.discordBridge.register();
+      this.aiBridge.register();
       ipcMain.handle("file:consumeOpenRequest", () => this.pending.consume());
 
       const window = this.windowManager.create();
@@ -339,6 +678,7 @@ class JsonForgeApp {
 
     app.on("window-all-closed", () => {
       this.discordRpc.destroy();
+      this.aiBridge.dispose();
       if (process.platform !== "darwin") app.quit();
     });
 
